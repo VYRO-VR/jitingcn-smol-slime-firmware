@@ -17,6 +17,9 @@ code runs on the worker. PWM MMIO STOP produces the STOPPED event and models its
 asynchronous control-block update (the IRQ itself is excluded). Error cases
 inject a peripheral initialization-state failure at START or an invalid PWM
 channel at the API boundary; actual driver recovery and log packaging execute.
+For inverted pixels, PWM0 MMIO consumes the actual EasyDMA sequence. RTC1
+advances on reads so missing SEQEND or STOPPED events exercise the linked
+helper's timeout and cleanup without substituting a driver return or log.
 Message queue backpressure is not injected: sole-owner reachability is unproved.
 
 This measures a LOWER BOUND, not maximum or physical safety. Thread-entry wrapper,
@@ -31,9 +34,10 @@ from collections import Counter, deque
 import hashlib
 import json
 from pathlib import Path
+import struct
 
 from elftools.elf.elffile import ELFFile
-from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE,
+from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,
                      UC_MODE_MCLASS, UC_MODE_THUMB)
 from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
                                UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3,
@@ -43,6 +47,9 @@ SCRATCH = 0x21000000
 SENTINEL = SCRATCH + 0xFF000
 SETUP_TOP = SCRATCH + 0xFE000
 LIMIT = 5_000_000
+PWM0 = 0x4001C000
+RTC1_COUNTER = 0x40011504
+ETIMEDOUT = 116  # nRF52 target libc, not the host errno
 REGS = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
 
 ABI_TYPES = {
@@ -117,7 +124,7 @@ class Image:
                         if not inline_name or inline_name.value.decode() not in (
                                 'nrfx_i2s_start', 'nrfx_i2s_init', 'nrfx_pwm_simple_playback',
                                 'led_hw_write', 'led_hw_init', 'led_worker_step', 'trigger_start',
-                                'pwm_resume', 'pwm_suspend'):
+                                'pwm_resume', 'pwm_suspend', 'led_pixel_pwm_set_rgb'):
                             continue
                         low = die.attributes.get('DW_AT_low_pc')
                         high = die.attributes.get('DW_AT_high_pc')
@@ -251,7 +258,16 @@ class Replay:
         self.behaviors, self.behaviors_size = image.symbol('behaviors')
         self.semantic_behaviors, self.semantic_behaviors_size = image.symbol('semantic_behaviors')
         self.debug = image.config.get('CONFIG_LED_DEBUG') == 'y'
-        self.kind = 'pixel' if image.config.get('CONFIG_WS2812_STRIP_I2S') == 'y' else 'pwm'
+        capability = self.get(image.symbol('hardware')[0], 'led_hardware_info', 'capability')
+        self.kind = 'pwm'
+        if capability == image.enum('LED_CAP_RGB_PIXEL'):
+            self.kind = 'pixel' if image.config.get('CONFIG_WS2812_STRIP_I2S') == 'y' else 'pixel_pwm'
+        if self.kind == 'pixel_pwm':
+            self.cpu.hook_add(UC_HOOK_MEM_READ, self.tick_rtc, begin=RTC1_COUNTER, end=RTC1_COUNTER)
+            self.pixel_words = image.symbol('pixel_words')
+            self.pixel_running = False
+            self.pixel_stops = Counter()
+            self.quiesce_ack = False
         self.phases = ['startup', 'ready', 'charging', 'charging_fade', 'charging_same_slot', 'charging_down',
                        'event', 'event_gap1', 'event_second', 'event_gap2', 'event_third',
                        'event_gap3', 'event_fourth', 'event_tail', 'event_tail_end', 'event_finish',
@@ -261,11 +277,12 @@ class Replay:
                        'button_black', 'button_blink', 'button_blink_gap', 'manual_exit',
                        'cancel', 'cancel_gap', 'cancel_finish',
                        'fault', 'fault_gap', 'fault_second', 'fault_pause', 'fault_repeat', 'fault_repeat_gap',
+                       'test_first', 'test_gap', 'test_second', 'test_dark', 'test_dark_end',
+                       'test_repeat', 'test_repeat_gap',
                        'safety_record', 'safety_clear', 'solid', 'cache', 'error_recoverable',
                        'error_black', 'error_exhausted', 'black', 'resume']
         if self.debug:
             self.phases += ['preview_finite', 'preview_expired', 'preview_white', 'preview_amber']
-            capability = self.get(image.symbol('hardware')[0], 'led_hardware_info', 'capability')
             if capability not in (image.enum('LED_CAP_RGB_PWM'), image.enum('LED_CAP_RGB_PIXEL')):
                 self.phases = [phase for phase in self.phases if phase not in ('preview_white', 'preview_amber')]
         self.phases += ['pre_quiesce', 'quiesce']
@@ -359,6 +376,8 @@ class Replay:
                 self.put(self.clock, 'onoff_manager', 'refs', 1)
         if self.kind == 'pixel' and not (self.pixel and self.i2s_device):
             raise RuntimeError('Required pixel/I2S boot init was not found')
+        if self.kind == 'pixel_pwm' and PWM0 in self.pwm_regs:
+            raise RuntimeError('Pixel PWM0 is also owned by nrfx')
         if self.kind == 'pwm' and not self.pwm_regs:
             raise RuntimeError('Required PWM boot init was not found')
         self.setup_visits = dict(self.visits)
@@ -406,6 +425,8 @@ class Replay:
                  'button_down': 500, 'button_black': 500, 'button_blink': 250, 'button_blink_gap': 500,
                  'fault_gap': 800, 'fault_second': 200, 'fault_pause': 800,
                  'fault_repeat': 3200, 'fault_repeat_gap': 800,
+                 'test_gap': 200, 'test_second': 200, 'test_dark': 200,
+                 'test_dark_end': 9399, 'test_repeat': 1, 'test_repeat_gap': 200,
                  'safety_clear': 6000}.get(phase, 100)
         self.now = 10_000 if phase == 'ready' else self.now + delta
         if phase == 'charging_down':
@@ -419,6 +440,7 @@ class Replay:
                      'cancel_gap', 'cancel_finish', 'button_plateau', 'button_marker', 'button_fade',
                      'button_down', 'button_black', 'button_blink', 'button_blink_gap',
                      'fault_gap', 'fault_second', 'fault_pause', 'fault_repeat', 'fault_repeat_gap',
+                     'test_gap', 'test_second', 'test_dark', 'test_dark_end', 'test_repeat', 'test_repeat_gap',
                      'safety_clear'):
             return
         # Emulate producer facts, never the worker's selection/envelope/output.
@@ -457,6 +479,10 @@ class Replay:
             owner = self.member(self.engine, 'led_engine', 'owners')
             owner += self.image.enum('LED_OWNER_SENSOR') * self.image.structs['led_owner_state'][0]
             self.put(owner, 'led_owner_state', 'fault', self.image.enum('LED_FAULT_SENSOR'))
+        elif phase == 'test_first':
+            owner = self.member(self.engine, 'led_engine', 'owners')
+            owner += self.image.enum('LED_OWNER_SYSTEM') * self.image.structs['led_owner_state'][0]
+            self.put(owner, 'led_owner_state', 'maintenance', 1)
         elif phase == 'safety_record':
             owner = self.member(self.engine, 'led_engine', 'owners')
             owner += self.image.enum('LED_OWNER_TCAL') * self.image.structs['led_owner_state'][0]
@@ -481,16 +507,74 @@ class Replay:
             if phase == 'manual_exit':
                 owner += self.image.enum('LED_OWNER_SYSTEM') * self.image.structs['led_owner_state'][0]
             for key, value in dict(session=1, request_id=1, revision=1,
-                                   # Exhaustion follows an actual verified black
-                                   # frame, so its peak request cannot be cache-hit.
-                                   origin_ms=self.now - (0 if phase == 'error_exhausted' else 350),
+                                   origin_ms=self.now - (0 if phase == 'error_exhausted' or (
+                                       self.kind == 'pixel_pwm' and phase == 'error_recoverable') else 350),
                                    identity=self.phase * 10,
                                    semantic=self.image.enum(
                                        'LED_MANUAL_EXIT' if phase == 'manual_exit' else
                                        'LED_EXIT_PENDING' if phase.startswith('error') else 'LED_WAIT_STILL')).items():
                 self.put(owner, 'led_owner_state', key, value)
 
+    def tick_rtc(self, cpu, access, address, size, value, user_data):
+        ticks = self.word(address) + 1
+        self.put_word(address, ticks)
+        if self.pixel_running and ticks == self.pixel_end:
+            phase = self.phases[self.phase]
+            if phase != 'error_recoverable':
+                self.put_word(PWM0 + 0x110, 1)  # SEQEND[0]
+            if phase in ('error_recoverable', 'error_exhausted'):
+                self.injected += 1
+                self.phase_injected[phase] += 1
+            else:
+                self.put_word(PWM0 + 0x104, 1)  # SEQEND0_STOP
+                self.pixel_running = False
+
+    def pixel_task(self, task):
+        phase = self.phases[self.phase]
+        if task == 0x008:  # TASKS_SEQSTART[0]
+            if self.pixel_running or self.word(PWM0 + 0x500) != 1 or self.word(PWM0 + 0x560) != 36:
+                raise RuntimeError('Expected enabled idle PWM0 on P1.04')
+            if self.word(PWM0 + 0x200) != 1 or any(self.word(PWM0 + off) for off in (0x104, 0x110, 0x11C)):
+                raise RuntimeError('Expected SEQEND0_STOP and cleared PWM0 events')
+            if self.word(PWM0 + 0x508) != 23 or any(
+                    self.word(PWM0 + off) for off in (0x504, 0x50C, 0x510, 0x514, 0x528, 0x52C)):
+                raise RuntimeError('Expected 23 ticks per pixel bit at 16 MHz, UP, common, no repeats')
+            ptr, count = struct.unpack('<II', self.cpu.mem_read(PWM0 + 0x520, 8))
+            if (count != 472 or ptr & 3 or not 0x20000000 <= ptr <= 0x20040000 - count * 2
+                    or (ptr, count * 2) != self.pixel_words):
+                raise RuntimeError(f'Invalid pixel EasyDMA sequence: {ptr:#x}, {count} words')
+            words = struct.unpack('<472H', self.cpu.mem_read(ptr, count * 2))
+            data = words[224:248]
+            if any(words[:224]) or any(words[248:]) or any(w not in (5, 12) for w in data):
+                raise RuntimeError('Invalid inverted pixel reset or data words')
+            grb = 0
+            for word in data:
+                grb = (grb << 1) | (word == 12)
+            rgb = [(grb >> 8) & 255, grb >> 16, grb & 255]
+            self.phase_pixel_frames.setdefault(phase, []).append(rgb)
+            self.outputs += 1
+            self.phase_outputs[phase] += 1
+            self.nonzero_outputs += bool(grb)
+            self.phase_nonzero_outputs[phase] += bool(grb)
+            self.pixel_running = True
+            self.pixel_end = self.word(RTC1_COUNTER) + (count * 23 * 32768 + 15_999_999) // 16_000_000
+        else:  # TASKS_STOP
+            if not self.pixel_running or self.word(PWM0 + 0x200) or not self.phase_injected[phase]:
+                raise RuntimeError('Expected PWM0 STOP only after timeout with SHORTS cleared')
+            self.pixel_stops[phase] += 1
+            if phase == 'error_recoverable':
+                self.put_word(PWM0 + 0x104, 1)
+                self.pixel_running = False
+
     def mmio(self, cpu, access, address, size, value, user_data):
+        if self.kind == 'pixel_pwm':
+            if address in (PWM0 + 4, PWM0 + 8) and value:
+                self.pixel_task(address - PWM0)
+                return
+            if address == PWM0 + 0x500 and not value and self.pixel_running:
+                if not self.pixel_stops[self.phases[self.phase]]:
+                    raise RuntimeError('PWM0 disabled before automatic or fallback STOP')
+                self.pixel_running = False
         # nRF52 PWM TASKS_STOP=0x004, EVENTS_STOPPED=0x104. Keep actual
         # stop/stopped-check/playback code, replacing only peripheral response.
         for base in self.pwm_regs:
@@ -570,6 +654,9 @@ class Replay:
             self.phase_semantics[phase] = selected
             self.phase_errors[phase] = self.word(self.image.symbol('reported_error')[0])
             self.phase_powered[phase] = self.get(self.image.symbol('hardware')[0], 'led_hardware_info', 'powered')
+            if self.kind == 'pixel_pwm' and self.phase_outputs[phase]:
+                if self.pixel_running or self.word(PWM0 + 0x500) or not self.word(PWM0 + 0x560) & (1 << 31):
+                    raise RuntimeError(f'PWM0 not stopped, disabled and disconnected in {phase}')
             if self.debug:
                 preview = self.member(self.engine, 'led_engine', 'preview')
                 self.phase_previews[phase] = self.get(preview, 'led_preview_record', 'status')
@@ -589,6 +676,9 @@ class Replay:
                       'k_sem_give', 'z_impl_k_mutex_lock', 'z_impl_k_mutex_unlock',
                       'k_mutex_init', 'z_impl_k_mutex_init', 'irq_enable',
                       'arch_irq_enable', 'z_arm_irq_priority_set'):
+            if (self.kind == 'pixel_pwm' and phase == 'quiesce' and name.endswith('k_sem_give')
+                    and self.reg(0) == self.image.symbol('led_quiesced')[0]):
+                self.quiesce_ack = True
             self.stubs[name] += 1
             self.ret()
         elif name == 'k_mem_slab_alloc':
@@ -615,6 +705,8 @@ class Replay:
         elif name == 'cbprintf_package_convert':
             self.conversions += int(self.measuring)
         elif name == 'pwm_nrfx_set_cycles' and self.measuring:
+            if self.kind == 'pixel_pwm':
+                raise RuntimeError('Pixel worker drove a Zephyr PWM channel')
             self.outputs += 1
             self.phase_outputs[phase] += 1
             self.pwm_channels.add(self.reg(1))
@@ -674,10 +766,12 @@ class Replay:
             failures.append('Required worker scenario did not complete')
         if used > self.budget:
             failures.append(f'Measured {used} bytes exceeds linked usable budget {self.budget}')
+        if self.kind == 'pixel_pwm' and used > 512:
+            failures.append(f'Measured {used} bytes exceeds the 512-byte pixel PWM limit')
         if self.completed:
             if not self.nonzero_outputs or not self.outputs:
                 failures.append('No actual nonzero driver output visited')
-            if not self.injected or not self.finalized or not self.packages:
+            if self.kind != 'pixel_pwm' and not (self.injected and self.finalized and self.packages):
                 failures.append('Required driver error and actual cbprintf log packaging/finalize not visited')
             if self.phase_outputs['cache']:
                 failures.append('Unchanged-frame cache fixture unexpectedly called the driver')
@@ -705,6 +799,15 @@ class Replay:
                           'fault_gap', 'fault_pause', 'fault_repeat_gap'):
                 if self.phase_nonzero_outputs[phase]:
                     failures.append(f'Glyph dark phase emitted actual light: {phase}')
+            for phase in ('test_first', 'test_gap', 'test_second', 'test_dark', 'test_dark_end',
+                          'test_repeat', 'test_repeat_gap'):
+                lit = phase in ('test_first', 'test_second', 'test_repeat')
+                if self.phase_semantics[phase] != self.image.enum('LED_TEST_ACTIVE'):
+                    failures.append(f'Maintenance did not select LED_TEST_ACTIVE in {phase}')
+                if (bool(self.phase_outputs[phase]) != (phase != 'test_dark_end')
+                        or bool(self.phase_nonzero_outputs[phase]) != lit
+                        or bool(self.phase_powered[phase]) != lit or self.phase_errors[phase]):
+                    failures.append(f'Incorrect test double-flash driver output or power in {phase}')
             expected_semantics = {
                 'ready': 'LED_READY', 'event': 'LED_SUCCESS', 'event_tail': 'LED_SUCCESS',
                 'event_gap1': 'LED_SUCCESS', 'event_second': 'LED_SUCCESS',
@@ -753,9 +856,27 @@ class Replay:
                 for phase in ('preview_finite', 'preview_white', 'preview_amber'):
                     if phase in self.phases and not self.phase_outputs[phase]:
                         failures.append(f'Required debug-preview output was not visited: {phase}')
-            required = ['pm_device_action_run', 'pwm_nrfx_set_cycles'] if self.kind == 'pwm' else [
-                'ws2812_strip_update_rgb', 'ws2812_strip_update', 'i2s_nrfx_write',
-                'i2s_nrfx_trigger', 'start_transfer', 'nrfx_i2s_start', 'onoff_request']
+            if self.kind == 'pixel_pwm':
+                required = ['led_pixel_pwm_set_rgb']
+                for phase in ('error_recoverable', 'error_exhausted'):
+                    if self.pixel_stops[phase] != 1:
+                        failures.append(f'Expected one fallback PWM0 STOP in {phase}')
+                    if self.phase_outputs[phase] != 1 or not self.phase_nonzero_outputs[phase]:
+                        failures.append(f'Expected one nonblack pixel transfer in {phase}')
+                    if self.phase_errors[phase] != (-ETIMEDOUT & 0xFFFFFFFF) or self.phase_powered[phase]:
+                        failures.append(f'Pixel timeout did not publish -ETIMEDOUT and cut power in {phase}')
+                for phase in ('black', 'quiesce'):
+                    if self.phase_nonzero_outputs[phase] or self.phase_powered[phase]:
+                        failures.append(f'Pixel was not black and powered off in {phase}')
+                if not self.phase_powered['resume'] or not self.phase_nonzero_outputs['resume']:
+                    failures.append('Pixel did not resume after timeout recovery')
+                if not self.quiesce_ack:
+                    failures.append('Worker did not acknowledge pixel quiesce')
+            elif self.kind == 'pwm':
+                required = ['pm_device_action_run', 'pwm_nrfx_set_cycles']
+            else:
+                required = ['ws2812_strip_update_rgb', 'ws2812_strip_update', 'i2s_nrfx_write',
+                            'i2s_nrfx_trigger', 'start_transfer', 'nrfx_i2s_start', 'onoff_request']
             for name in required:
                 if not (self.visits[name] or self.inline_visits[name]):
                     failures.append(f'Required linked driver chain was not visited: {name}')
@@ -792,9 +913,11 @@ class Replay:
                     phase_stack_bytes={phase: self.top - low for phase, low in self.phase_lowest.items()},
                     phase_hardware_errors=self.phase_errors, phase_preview_status=self.phase_previews,
                     phase_hardware_powered=self.phase_powered,
+                    **({'quiesce_acknowledged': self.quiesce_ack} if self.kind == 'pixel_pwm' else {}),
                     descriptor_styles={name: self.get(self.behavior(name), 'led_behavior', 'style')
                                        for name in ('LED_STAGE_ACK', 'LED_SUCCESS', 'LED_CANCELLED', 'LED_REJECTED',
-                                                    'LED_SENSOR_MISSING', 'LED_SENSOR_FAULT', 'LED_SAFETY_FAULT')},
+                                                    'LED_SENSOR_MISSING', 'LED_SENSOR_FAULT', 'LED_SAFETY_FAULT',
+                                                    'LED_TEST_ACTIVE')},
                     selected_semantics=sorted(self.semantics), actual_function_visits=dict(self.visits),
                     actual_inlined_driver_visits=dict(self.inline_visits),
                     replaced_boundary_calls=dict(self.stubs),

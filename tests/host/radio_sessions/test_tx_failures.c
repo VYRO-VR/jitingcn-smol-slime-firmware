@@ -13,7 +13,7 @@ struct esb_evt { int evt_id; unsigned tx_attempts; };
 static int esb_conn_state;
 static uint32_t ping_failures, ping_success_streak;
 static int consecutive_enomem_errors;
-static bool ping_pending, ping_failed, collecting, idle;
+static bool ping_pending, collecting, idle;
 static int64_t now_ms, ping_send_time, connection_error_start_time;
 static struct {
     uint8_t type, length;
@@ -23,6 +23,9 @@ static struct {
 static unsigned drops, starts, clock_stops;
 static unsigned milestone_logs, threshold_logs, pairing_logs, ordinary_logs;
 static unsigned logged_success, logged_failed, logged_rate;
+static unsigned irq_depth;
+static unsigned irq_lock(void) { return irq_depth++; }
+static void irq_unlock(unsigned key) { assert(irq_depth == key + 1); irq_depth = key; }
 
 static int64_t k_uptime_get(void) { return now_ms; }
 static uint32_t k_uptime_get_32(void) { return (uint32_t)now_ms; }
@@ -32,12 +35,13 @@ static bool esb_is_idle(void) { return idle; }
 static void drop_failed_tx_payload(void) { ++drops; }
 static void esb_start_queued_tx(void) { ++starts; }
 static void clocks_stop(void) { ++clock_stops; }
-static void debug_log(const char *format, ...) { (void)format; }
+static void __attribute__((unused)) debug_log(const char *format, ...) { (void)format; }
 
 /* Classify meaning, not complete message wording or formatting. The focused
  * production cases have two warning classes and one three-counter stats log. */
 static void warning_log(const char *format, ...)
 {
+    assert(!irq_depth);
     if (strstr(format, "threshold")) ++threshold_logs;
     else ++milestone_logs;
 }
@@ -60,13 +64,14 @@ static void stats_log(const char *format, ...)
 #define LOG_DBG(...) debug_log(__VA_ARGS__)
 #define LOG_WRN(...) warning_log(__VA_ARGS__)
 #define LOG_INF(...) stats_log(__VA_ARGS__)
+#include "relay_off.h"
 #include "tx_failures.inc"
 
 static void reset(void)
 {
     esb_conn_state = ESB_ST_PAIRED;
     ping_failures = ping_success_streak = consecutive_enomem_errors = 0;
-    ping_pending = ping_failed = collecting = false;
+    ping_pending = collecting = false;
     idle = true;
     now_ms = ping_send_time = connection_error_start_time = 0;
     memset(&last_tx, 0, sizeof(last_tx));
@@ -96,7 +101,7 @@ static void callback_accounting(void)
         reset();
         overdue(count - 1);
         fail();
-        assert(ping_failures == count && ping_failed && !ping_pending);
+        assert(ping_failures == count && !ping_pending);
         assert(ping_success_streak == 0 && milestone_logs == 0);
         for (unsigned i = 0; i < 30; ++i) {
             now_ms += 100;
@@ -114,10 +119,10 @@ static void age_boundary(void)
     ping_pending = true;
     ping_success_streak = 2;
     for (now_ms = 0; now_ms <= get_ping_interval_ms() - 100; ++now_ms) fail();
-    assert(ping_failures == 10 && ping_pending && !ping_failed);
+    assert(ping_failures == 10 && ping_pending);
     assert(ping_success_streak == 2 && milestone_logs == 0);
     fail();
-    assert(ping_failures == 11 && !ping_pending && ping_failed);
+    assert(ping_failures == 11 && !ping_pending);
     assert(ping_success_streak == 0 && milestone_logs == 0);
 
     reset();
@@ -159,7 +164,7 @@ static void non_ping_failure(void)
     last_tx.type = 0x03;
     overdue(9);
     fail();
-    assert(ping_failures == 10 && ping_failed && !ping_pending);
+    assert(ping_failures == 10 && !ping_pending);
     assert(ping_success_streak == 0 && milestone_logs == 0);
     overdue(TX_ERROR_THRESHOLD - 1);
     fail();

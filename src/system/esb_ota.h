@@ -76,6 +76,8 @@
  */
 #define OTA_DATA_HEADER_SIZE    4
 #define OTA_DATA_MAX_PAYLOAD    60  /* 64 - 4 header bytes */
+#define OTA_DATA_CRC32_SIZE     4   /* Optional LE32 IEEE CRC32 trailer (0x26) */
+#define OTA_STATUS_CAP_DATA_CRC32 0x01 /* Byte 9 capability bit in OTA_STATUS */
 
 /*
  * ── OTA Begin Packet Format (Receiver → Tracker, 64 bytes) ─────────
@@ -109,7 +111,7 @@
 #define OTA_STATUS_PACKET_SIZE  13
 
 /*
- * ── OTA Firmware Info Packet (Tracker → Receiver, 66 bytes) ────────
+ * OTA Firmware Info Packet (Tracker → Receiver, 66 or 71 bytes)
  *
  * Byte  0:     ESB_OTA_FW_INFO_TYPE (0x22)
  * Byte  1:     tracker_id
@@ -124,9 +126,13 @@
  * Byte 14:     ota_protocol_version
  * Byte 15-62:  board_target (null-terminated string, max 48 bytes)
  * Byte 63-64:  flash_base_address (uint16 BE, page-aligned: actual_addr >> 12)
- * Byte 65:     CRC-8 CCITT
+ * Byte 65:     CRC-8 CCITT over bytes 0-64, seed 0
+ * Optional UF2 version:
+ * Byte 66:     zero (padding to the sixth HID chunk)
+ * Byte 67-70:  0xB1, major, minor, patch
  */
 #define OTA_FW_INFO_PACKET_SIZE 66
+#define OTA_FW_INFO_UF2_PACKET_SIZE 71
 
 #define OTA_BOOTLOADER_NONE          0
 #define OTA_BOOTLOADER_ADAFRUIT_UF2  1
@@ -223,23 +229,6 @@ struct bootloader_settings {
 	uint32_t app_image_size;
 	uint32_t sd_image_start;
 } __attribute__((packed));
-
-/*
- * ── CRC Helpers ─────────────────────────────────────────────────────
- */
-
-/* CRC-8 CCITT (polynomial 0x07), used for ESB packet validation */
-static inline uint8_t esb_ota_crc8(const uint8_t *data, size_t len)
-{
-	uint8_t crc = 0;
-	for (size_t i = 0; i < len; i++) {
-		crc ^= data[i];
-		for (int j = 0; j < 8; j++) {
-			crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
-		}
-	}
-	return crc;
-}
 
 /*
  * ── API Functions ───────────────────────────────────────────────────

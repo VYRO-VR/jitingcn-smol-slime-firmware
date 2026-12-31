@@ -10,9 +10,17 @@ extern void connection_tracker_event_wake(void);
 #define QUEUE_SIZE 32
 #define OP_SIZE 8
 struct record {
-	struct tracker_event event;
-	uint32_t token, born, sent;
-	uint8_t copies, limit;
+	uint32_t token;
+	uint32_t born;
+	uint16_t event_seq;
+	uint16_t operation_id;
+	uint8_t kind;
+	uint8_t event;
+	uint8_t outcome;
+	uint8_t phase;
+	uint8_t detail;
+	uint8_t copies;
+	uint8_t limit;
 	bool valid;
 };
 struct operation {
@@ -24,7 +32,7 @@ struct operation {
 };
 struct state_slot {
 	struct record published;
-	uint32_t changed, last_observed, last_publish;
+	uint32_t changed, last_observed, last_publish, last_sent;
 	uint8_t phase, detail;
 	bool candidate, observed, publish_valid;
 };
@@ -43,8 +51,11 @@ static uint32_t drops, coalesces, suppressions;
 static uint16_t sequence, next_operation;
 static uint8_t queue_rr, op_rr, state_rr;
 static bool send_gate, notify_pending, entropy_failed;
+static bool deadline_cache_valid, deadline_cache_diag;
+static uint32_t deadline_cache_other;
 /* One connection owner performs selection and its synchronous ESB admission. */
 static struct record selected;
+static uint32_t selected_nonce;
 static bool due(uint32_t now, uint32_t at)
 {
 	return (int32_t)(now - at) >= 0;
@@ -84,17 +95,15 @@ static struct record materialize(
 )
 {
 	return (struct record){
-		.event
-		= {.nonce = nonce,
-		   .event_seq = sequence++,
-		   .operation_id = op,
-		   .kind = kind,
-		   .event = event,
-		   .outcome = outcome,
-		   .phase = phase,
-		   .detail = detail},
 		.token = token_next(),
 		.born = now,
+		.event_seq = sequence++,
+		.operation_id = op,
+		.kind = kind,
+		.event = event,
+		.outcome = outcome,
+		.phase = phase,
+		.detail = detail,
 		.limit = limit,
 		.valid = true
 	};
@@ -106,6 +115,7 @@ static bool startup_pending(const struct record *r)
 }
 static void enqueue(struct record record)
 {
+	deadline_cache_valid = false;
 	unsigned victim = 0;
 	bool found = false;
 	for (unsigned i = 0; i < QUEUE_SIZE; i++) {
@@ -117,8 +127,8 @@ static void enqueue(struct record record)
 		if (startup_pending(&queue[i])) {
 			continue;
 		}
-		bool power = queue[i].event.kind == TRACKER_EVENT_KIND_POWER;
-		bool victim_power = queue[victim].event.kind == TRACKER_EVENT_KIND_POWER;
+		bool power = queue[i].kind == TRACKER_EVENT_KIND_POWER;
+		bool victim_power = queue[victim].kind == TRACKER_EVENT_KIND_POWER;
 		if (startup_pending(&queue[victim]) || (!power && victim_power)
 			|| (power == victim_power
 				&& ((queue[i].copies && !queue[victim].copies)
@@ -130,8 +140,8 @@ static void enqueue(struct record record)
 	if (!found) {
 		drops++;
 		/* Ordinary telemetry must not evict a power notice's repeat budget. */
-		if (queue[victim].event.kind == TRACKER_EVENT_KIND_POWER
-			&& record.event.kind != TRACKER_EVENT_KIND_POWER) {
+		if (queue[victim].kind == TRACKER_EVENT_KIND_POWER
+			&& record.kind != TRACKER_EVENT_KIND_POWER) {
 			return;
 		}
 	}
@@ -217,6 +227,7 @@ uint16_t cal_event_begin(uint8_t kind, uint8_t phase, uint8_t detail)
 			publish_operation(op, CAL_EVENT_BEGIN, 0, phase, detail, now, 1);
 		}
 		notify_pending = true;
+		deadline_cache_valid = false;
 	}
 	k_spin_unlock(&event_lock, key);
 	return id;
@@ -242,6 +253,7 @@ void cal_event_step(uint16_t id, uint8_t phase, uint8_t detail)
 		if (phase == CAL_PHASE_RETRY && op->retry_valid && op->retry_reason == detail
 			&& !due(now, op->retry_at + 1000)) {
 			suppressions++;
+			deadline_cache_valid = false;
 			k_spin_unlock(&event_lock, key);
 			return;
 		}
@@ -258,13 +270,14 @@ void cal_event_step(uint16_t id, uint8_t phase, uint8_t detail)
 			} else {
 				notify_pending = true;
 			}
-			if (op->latest.valid && op->latest.event.event == CAL_EVENT_STEP && !op->latest.copies) {
+			if (op->latest.valid && op->latest.event == CAL_EVENT_STEP && !op->latest.copies) {
 				op->latest.valid = false;
 			}
 			op->phase = phase;
 			op->detail = detail;
 			op->changed = now;
 			op->candidate = true;
+			deadline_cache_valid = false;
 		}
 	}
 	k_spin_unlock(&event_lock, key);
@@ -296,6 +309,7 @@ void cal_event_end(uint16_t id, uint8_t outcome, uint8_t phase, uint8_t reason)
 		} else {
 			publish_operation(op, CAL_EVENT_END, outcome, phase, reason, now, 3);
 		}
+		deadline_cache_valid = false;
 	}
 	k_spin_unlock(&event_lock, key);
 }
@@ -326,9 +340,10 @@ static void set_state(unsigned i, uint8_t phase, uint8_t detail, uint32_t now)
 	if (s->candidate && s->phase == phase && s->detail == detail) {
 		return;
 	}
-	if (s->published.valid && s->published.event.phase == phase && s->published.event.detail == detail) {
+	if (s->published.valid && s->published.phase == phase && s->published.detail == detail) {
 		if (s->candidate) {
 			coalesces++;
+			deadline_cache_valid = false;
 		}
 		s->candidate = false;
 		s->phase = phase;
@@ -345,19 +360,7 @@ static void set_state(unsigned i, uint8_t phase, uint8_t detail, uint32_t now)
 	notify_pending = true;
 	/* A changed value must immediately stop all repetition of the old value. */
 	s->published.copies = s->published.limit;
-}
-void tracker_event_set_state(uint8_t kind, uint8_t phase, uint8_t detail)
-{
-	if (kind != 0x20 && kind != 0x21) {
-		return;
-	}
-	uint32_t now = k_uptime_get_32();
-	k_spinlock_key_t key = k_spin_lock(&event_lock);
-	struct tracker_event e = {.nonce = nonce, .kind = kind, .event = CAL_EVENT_STATE, .phase = phase, .detail = detail};
-	if (tracker_event_valid(&e)) {
-		set_state(kind - 0x20, phase, detail, now);
-	}
-	k_spin_unlock(&event_lock, key);
+	deadline_cache_valid = false;
 }
 void tracker_event_notice(uint8_t kind, uint8_t phase, uint8_t detail)
 {
@@ -379,8 +382,8 @@ void tracker_event_notice(uint8_t kind, uint8_t phase, uint8_t detail)
 		}
 		if (kind == TRACKER_EVENT_KIND_POWER && phase == POWER_WOM_CANCELLED) {
 			for (unsigned i = 0; i < QUEUE_SIZE; i++) {
-				if (queue[i].valid && queue[i].event.kind == TRACKER_EVENT_KIND_POWER
-					&& queue[i].event.phase == POWER_WILL_WOM) {
+				if (queue[i].valid && queue[i].kind == TRACKER_EVENT_KIND_POWER
+					&& queue[i].phase == POWER_WILL_WOM) {
 					queue[i].valid = false;
 				}
 			}
@@ -403,6 +406,7 @@ void tracker_events_schedule_boot(bool wake, bool watchdog_reset)
 		startup.pending[0] = true;
 		startup.pending[1] = watchdog_reset;
 		notify_pending = true;
+		deadline_cache_valid = false;
 	}
 	k_spin_unlock(&event_lock, key);
 	tracker_events_notify();
@@ -429,6 +433,7 @@ void tracker_events_sensor_invalidate(uint8_t reason)
 			set_state(i, 2, i ? states[i].detail : reason, now);
 		}
 	}
+	deadline_cache_valid = false;
 	k_spin_unlock(&event_lock, key);
 }
 void tracker_events_observe_sensor(
@@ -448,6 +453,9 @@ void tracker_events_observe_sensor(
 	if (nonce && frame_epoch == epoch) {
 #if defined(CONFIG_TRACKER_EVENT_TRACKER_REST)
 		if (tracker_fresh) {
+			if (!states[0].observed) {
+				deadline_cache_valid = false;
+			}
 			states[0].observed = true;
 			states[0].last_observed = now;
 			set_state(0, tracker_rest ? 1 : 0, 0, now);
@@ -458,9 +466,15 @@ void tracker_events_observe_sensor(
 #endif
 #if defined(CONFIG_TRACKER_EVENT_FUSION_REST)
 		if (backend != FUSION_BACKEND_VQF && backend != FUSION_BACKEND_EQF) {
+			if (states[1].observed) {
+				deadline_cache_valid = false;
+			}
 			states[1].observed = false;
 			set_state(1, 3, 0, now);
 		} else if (fusion_fresh) {
+			if (!states[1].observed) {
+				deadline_cache_valid = false;
+			}
 			states[1].observed = true;
 			states[1].last_observed = now;
 			set_state(1, fusion_rest ? 1 : 0, backend, now);
@@ -520,12 +534,12 @@ static struct record *oldest_first(bool power)
 	struct record *best = NULL;
 	for (unsigned i = 0; i < QUEUE_SIZE; i++) {
 		struct record *r = &queue[i];
-		if (!r->valid || (power ? r->event.kind != TRACKER_EVENT_KIND_POWER : r->copies != 0)) {
+		if (!r->valid || (power ? r->kind != TRACKER_EVENT_KIND_POWER : r->copies != 0)) {
 			continue;
 		}
-		bool urgent = power && (r->event.phase == POWER_WILL_SHUTDOWN || r->event.phase == POWER_WILL_REBOOT);
+		bool urgent = power && (r->phase == POWER_WILL_SHUTDOWN || r->phase == POWER_WILL_REBOOT);
 		bool best_urgent = best && power
-			&& (best->event.phase == POWER_WILL_SHUTDOWN || best->event.phase == POWER_WILL_REBOOT);
+			&& (best->phase == POWER_WILL_SHUTDOWN || best->phase == POWER_WILL_REBOOT);
 		if (!best || (urgent && !best_urgent)
 			|| (urgent == best_urgent && (int32_t)(r->token - best->token) < 0)) {
 			best = r;
@@ -569,11 +583,11 @@ static struct record *choose(uint32_t now)
 	for (unsigned i = 0; i < 2; i++) {
 		struct state_slot *s = &states[i];
 		if (s->observed && !s->candidate && s->published.valid && s->published.copies
-			&& due(now, s->published.sent + 5000)
-			&& ((!heartbeat_op && !heartbeat_state) || (int32_t)(s->published.sent + 5000 - oldest) < 0)) {
+			&& due(now, s->last_sent + 5000)
+			&& ((!heartbeat_op && !heartbeat_state) || (int32_t)(s->last_sent + 5000 - oldest) < 0)) {
 			heartbeat_op = NULL;
 			heartbeat_state = s;
-			oldest = s->published.sent + 5000;
+			oldest = s->last_sent + 5000;
 		}
 	}
 	if (heartbeat_op) {
@@ -594,6 +608,7 @@ static struct record *choose(uint32_t now)
 		struct state_slot *s = &states[i];
 		if (s->candidate && (!s->publish_valid || due(now, s->last_publish + 500))) {
 			s->published = materialize(0, 0x20 + i, CAL_EVENT_STATE, 0, s->phase, s->detail, now, 3);
+			s->last_sent = 0;
 			s->candidate = false;
 			state_rr = (i + 1) % 2;
 			return &s->published;
@@ -608,7 +623,7 @@ static struct record *choose(uint32_t now)
 			return progress(op, now);
 		}
 		/* A materialized progress packet rejected by ESB is still pending. */
-		if (op->latest.valid && op->latest.event.event == CAL_EVENT_STEP && !op->latest.copies) {
+		if (op->latest.valid && op->latest.event == CAL_EVENT_STEP && !op->latest.copies) {
 			op_rr = (i + 1) % OP_SIZE;
 			return &op->latest;
 		}
@@ -629,26 +644,36 @@ bool tracker_events_select(uint32_t now, uint8_t tracker_id, struct tracker_even
 		return false;
 	}
 	k_spinlock_key_t key = k_spin_lock(&event_lock);
+	deadline_cache_valid = false;
 	maintain(now);
 	struct record *r = nonce && (!send_gate || due(now, next_send)) ? choose(now) : NULL;
 	bool result = false;
 	if (r) {
-		struct tracker_event event = r->event;
-		event.tracker_id = tracker_id;
+		struct tracker_event event = {
+			.nonce = nonce,
+			.event_seq = r->event_seq,
+			.operation_id = r->operation_id,
+			.kind = r->kind,
+			.event = r->event,
+			.outcome = r->outcome,
+			.phase = r->phase,
+			.detail = r->detail,
+			.tracker_id = tracker_id,
+		};
 		result = tracker_event_encode(out->packet, &event);
 		out->token = r->token;
 		selected = *r;
+		selected_nonce = nonce;
 	}
 	k_spin_unlock(&event_lock, key);
 	return result;
 }
-static void receipt(struct record *r, uint32_t token, uint32_t now)
+static void receipt(struct record *r, uint32_t token)
 {
 	if (r->valid && r->token == token) {
 		if (r->copies < UINT8_MAX) {
 			r->copies++;
 		}
-		r->sent = now;
 	}
 }
 void tracker_events_complete(uint32_t token, bool success, uint32_t now)
@@ -657,12 +682,13 @@ void tracker_events_complete(uint32_t token, bool success, uint32_t now)
 		return;
 	}
 	k_spinlock_key_t key = k_spin_lock(&event_lock);
-	if (!selected.valid || selected.token != token || selected.event.nonce != nonce) {
+	if (!selected.valid || selected.token != token || selected_nonce != nonce) {
 		k_spin_unlock(&event_lock, key);
 		return;
 	}
 	send_gate = true;
 	next_send = now + (success ? TRACKER_EVENT_SPACING_MS : 10);
+	deadline_cache_valid = false;
 	if (success) {
 		bool startup_admitted = startup.token[0] == token || startup.token[1] == token;
 		for (unsigned i = 0; i < 2; i++) {
@@ -670,16 +696,16 @@ void tracker_events_complete(uint32_t token, bool success, uint32_t now)
 				startup.pending[i] = false;
 			}
 		}
-		struct operation *sent_op = lookup(selected.event.operation_id);
+		struct operation *sent_op = lookup(selected.operation_id);
 		if (sent_op) {
 			sent_op->heartbeat = now + 2000;
-			if (selected.event.event == CAL_EVENT_STEP) {
+			if (selected.event == CAL_EVENT_STEP) {
 				sent_op->progress_sent = now;
 				sent_op->progress_valid = true;
 			}
 		}
-		if (selected.event.event == CAL_EVENT_STATE && !selected.copies) {
-			unsigned i = selected.event.kind - TRACKER_EVENT_KIND_TRACKER_REST;
+		if (selected.event == CAL_EVENT_STATE && !selected.copies) {
+			unsigned i = selected.kind - TRACKER_EVENT_KIND_TRACKER_REST;
 			if (i < 2) {
 				states[i].last_publish = now;
 				states[i].publish_valid = true;
@@ -690,7 +716,7 @@ void tracker_events_complete(uint32_t token, bool success, uint32_t now)
 			if (r->valid && r->token == token && !r->copies && startup_admitted) {
 				r->born = now;
 			}
-			receipt(r, token, now);
+			receipt(r, token);
 			if (r->valid && r->token == token && r->copies >= r->limit) {
 				r->valid = false;
 			}
@@ -698,9 +724,9 @@ void tracker_events_complete(uint32_t token, bool success, uint32_t now)
 		for (unsigned i = 0; i < OP_SIZE; i++) {
 			struct operation *op = &operations[i];
 			if (op->latest.valid && op->latest.token == token) {
-				receipt(&op->latest, token, now);
+				receipt(&op->latest, token);
 				op->heartbeat = now + 2000;
-				if (op->latest.event.event == CAL_EVENT_STEP) {
+				if (op->latest.event == CAL_EVENT_STEP) {
 					op->progress_sent = now;
 					op->progress_valid = true;
 				}
@@ -713,7 +739,8 @@ void tracker_events_complete(uint32_t token, bool success, uint32_t now)
 					s->last_publish = now;
 					s->publish_valid = true;
 				}
-				receipt(&s->published, token, now);
+				receipt(&s->published, token);
+				s->last_sent = now;
 			}
 		}
 	}
@@ -738,17 +765,46 @@ static void deadline_add(uint32_t *best, uint32_t value, uint32_t now)
 uint32_t tracker_events_deadline(uint32_t now)
 {
 	k_spinlock_key_t key = k_spin_lock(&event_lock);
+	if (deadline_cache_valid && (!deadline_cache_diag || !due(now, diagnostics_at))) {
+		if (deadline_cache_other == UINT32_MAX || !due(now, deadline_cache_other)) {
+			bool obs_due = false;
+			uint32_t best = deadline_cache_other;
+			if (nonce) {
+				for (unsigned i = 0; i < 2; i++) {
+					if (states[i].observed) {
+						uint32_t obs_dl = states[i].last_observed + 1000;
+						if (due(now, obs_dl)) {
+							obs_due = true;
+							break;
+						}
+						deadline_add(&best, obs_dl, now);
+					}
+				}
+				if (!obs_due && best != UINT32_MAX && send_gate) {
+					best = later(best, next_send);
+					if (best == UINT32_MAX) {
+						best = 0;
+					}
+				}
+			}
+			if (!obs_due) {
+				k_spin_unlock(&event_lock, key);
+				return best;
+			}
+		}
+	}
+	uint32_t best_other = UINT32_MAX;
 	uint32_t best = UINT32_MAX;
 	if (nonce) {
 		maintain(now);
 		for (unsigned i = 0; i < 2; i++) {
 			if (startup.pending[i] && !startup.token[i]) {
-				deadline_add(&best, startup.at, now);
+				deadline_add(&best_other, startup.at, now);
 			}
 		}
 		for (unsigned i = 0; i < QUEUE_SIZE; i++) {
 			if (queue[i].valid) {
-				deadline_add(&best, now, now);
+				deadline_add(&best_other, now, now);
 			}
 		}
 		for (unsigned i = 0; i < OP_SIZE; i++) {
@@ -757,11 +813,11 @@ uint32_t tracker_events_deadline(uint32_t now)
 				continue;
 			}
 			if (op->active && hidden_online(op)) {
-				deadline_add(&best, op->born + 1000, now);
+				deadline_add(&best_other, op->born + 1000, now);
 			} else {
 				if (op->active && op->visible && (op->latest.valid || op->candidate)) {
 					deadline_add(
-						&best,
+						&best_other,
 						op->candidate && op->progress_valid ? later(op->heartbeat, op->progress_sent + 500)
 															: op->heartbeat,
 						now
@@ -769,29 +825,33 @@ uint32_t tracker_events_deadline(uint32_t now)
 				}
 				if (op->candidate) {
 					deadline_add(
-						&best,
+						&best_other,
 						op->progress_valid ? later(op->changed + 200, op->progress_sent + 500) : op->changed + 200,
 						now
 					);
 				}
-				if (op->latest.valid && op->latest.event.event == CAL_EVENT_STEP && !op->latest.copies) {
-					deadline_add(&best, now, now);
+				if (op->latest.valid && op->latest.event == CAL_EVENT_STEP && !op->latest.copies) {
+					deadline_add(&best_other, now, now);
 				}
 			}
 		}
 		for (unsigned i = 0; i < 2; i++) {
 			struct state_slot *s = &states[i];
-			if (s->observed) {
-				deadline_add(&best, s->last_observed + 1000, now);
-			}
 			if (s->candidate) {
-				deadline_add(&best, s->publish_valid ? s->last_publish + 500 : now, now);
+				deadline_add(&best_other, s->publish_valid ? s->last_publish + 500 : now, now);
 			} else if (s->published.valid) {
 				if (s->published.copies < s->published.limit) {
-					deadline_add(&best, now, now);
+					deadline_add(&best_other, now, now);
 				} else if (s->observed) {
-					deadline_add(&best, s->published.sent + 5000, now);
+					deadline_add(&best_other, s->last_sent + 5000, now);
 				}
+			}
+		}
+		best = best_other;
+		for (unsigned i = 0; i < 2; i++) {
+			struct state_slot *s = &states[i];
+			if (s->observed) {
+				deadline_add(&best, s->last_observed + 1000, now);
 			}
 		}
 		if (best != UINT32_MAX && send_gate) {
@@ -809,6 +869,9 @@ uint32_t tracker_events_deadline(uint32_t now)
 		diagnostics_at = now + 5000;
 		drops = coalesces = suppressions = 0;
 	}
+	deadline_cache_other = best_other;
+	deadline_cache_diag = (drops || coalesces || suppressions) != 0;
+	deadline_cache_valid = (best_other == UINT32_MAX || !due(now, best_other));
 	k_spin_unlock(&event_lock, key);
 	if (report) {
 		LOG_DBG("Event telemetry drop=%u coalesce=%u suppress=%u", d, c, s);
@@ -836,6 +899,7 @@ void tracker_events_session_changed(void)
 		return;
 	}
 	nonce = 0;
+	deadline_cache_valid = false;
 	k_spin_unlock(&event_lock, key);
 	for (unsigned i = 0; i < 4; i++) {
 		error = sys_csrand_get(&fresh, sizeof(fresh));
@@ -858,6 +922,7 @@ void tracker_events_session_changed(void)
 	}
 	nonce = error ? 0 : fresh;
 	entropy_failed = !nonce;
+	deadline_cache_valid = false;
 	k_spin_unlock(&event_lock, key);
 	if (error) {
 		LOG_ERR("Event session disabled: cryptographic entropy API failed (%d)", error);

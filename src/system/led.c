@@ -19,8 +19,8 @@ static uint32_t request_counter, event_counter;
 #ifdef CONFIG_LED_DEBUG
 static enum led_time_source clock_source;
 #endif
-K_SEM_DEFINE(led_changed, 0, 1);
-K_SEM_DEFINE(led_quiesced, 0, 1);
+static K_SEM_DEFINE(led_changed, 0, 1);
+static K_SEM_DEFINE(led_quiesced, 0, 1);
 static void led_thread(void);
 K_THREAD_DEFINE(led_thread_id, CONFIG_LED_THREAD_STACK_SIZE, led_thread, NULL, NULL, NULL, LED_THREAD_PRIORITY, 0, 0);
 
@@ -33,6 +33,22 @@ static void init_locked(uint32_t now_ms)
 	if (!initialized) {
 		led_engine_init(&engine, now_ms);
 		initialized = true;
+	}
+}
+void led_startup(void)
+{
+	uint32_t now_ms = local_ms();
+	k_spinlock_key_t key = k_spin_lock(&led_lock);
+	init_locked(now_ms);
+	bool changed = !engine.quiesced && !engine.startup_submitted;
+	if (changed) {
+		engine.startup_submitted = true;
+		engine.startup_active = true;
+		engine.startup_origin_ms = now_ms;
+	}
+	k_spin_unlock(&led_lock, key);
+	if (changed) {
+		k_sem_give(&led_changed);
 	}
 }
 static uint32_t next_id(uint32_t *counter)
@@ -108,8 +124,8 @@ uint32_t led_button_input(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&led_lock);
 	init_locked(local_ms());
-	bool changed = engine.button_hold_active || engine.button_event.present
-				 || (engine.active_event.present && engine.active_event.button_count);
+	bool changed = engine.button_hold_active || engine.button_event.base.present
+				 || (engine.active_event.base.present && engine.active_event.button_count);
 	uint32_t generation = led_engine_button_input(&engine);
 	k_spin_unlock(&led_lock, key);
 	if (changed) {
@@ -189,7 +205,7 @@ void led_connection_publish(const struct led_connection_facts *facts)
 }
 void led_power_publish(enum led_power_state state, bool low)
 {
-	if (state < LED_POWER_BATTERY || state > LED_POWER_EXTERNAL_UNKNOWN) {
+	if ((unsigned)state > LED_POWER_EXTERNAL_UNKNOWN) {
 		return;
 	}
 	uint32_t now_ms = local_ms();
@@ -204,22 +220,43 @@ void led_power_publish(enum led_power_state state, bool low)
 		k_sem_give(&led_changed);
 	}
 }
+static bool fault_set_locked(enum led_owner owner, enum led_fault_kind fault, uint32_t protection_id, uint32_t now_ms)
+{
+	const struct led_owner_state *state = &engine.owners[owner];
+	if (engine.quiesced || (state->fault == fault && (!protection_id || protection_id == state->protection_id))) {
+		return false;
+	}
+	led_engine_fault(&engine, owner, fault, protection_id, now_ms);
+	return true;
+}
+
+bool led_status_faults_set(enum led_fault_kind sensor, bool system)
+{
+	uint32_t now_ms = local_ms();
+	k_spinlock_key_t key = k_spin_lock(&led_lock);
+	init_locked(now_ms);
+	bool changed = fault_set_locked(LED_OWNER_SENSOR, sensor, 0, now_ms);
+	changed |= fault_set_locked(LED_OWNER_SYSTEM, system ? LED_FAULT_SYSTEM : LED_FAULT_NONE, 0, now_ms);
+	k_spin_unlock(&led_lock, key);
+	return changed;
+}
+
+void led_status_changed(void)
+{
+	k_sem_give(&led_changed);
+}
+
 void led_fault_publish(enum led_owner owner, enum led_fault_kind fault, uint32_t protection_id)
 {
 	/* Reject before computing changes: an invalid fault must not wake the
 	 * worker and consume or expire otherwise untouched pending feedback. */
-	if (!led_owner_valid(owner) || fault < LED_FAULT_NONE || fault > LED_FAULT_SAFETY) {
+	if (!led_owner_valid(owner) || (unsigned)fault > LED_FAULT_SAFETY) {
 		return;
 	}
 	uint32_t now_ms = local_ms();
 	k_spinlock_key_t key = k_spin_lock(&led_lock);
 	init_locked(now_ms);
-	const struct led_owner_state *state = &engine.owners[owner];
-	bool changed = !engine.quiesced
-				&& (state->fault != fault || (protection_id && protection_id != state->protection_id));
-	if (changed) {
-		led_engine_fault(&engine, owner, fault, protection_id, now_ms);
-	}
+	bool changed = fault_set_locked(owner, fault, protection_id, now_ms);
 	k_spin_unlock(&led_lock, key);
 	if (changed) {
 		k_sem_give(&led_changed);
@@ -475,11 +512,6 @@ static uint32_t led_worker_step(void)
 			if (wrap < wait_ms) {
 				wait_ms = wrap;
 			}
-#if CONFIG_LED_NETWORK_SYNC
-			if (wait_ms > 250) {
-				wait_ms = 250;
-			}
-#endif
 		}
 		envelope = chosen.button_count ? led_timeline_button_count(chosen.button_count, elapsed)
 									 : led_timeline_behavior(behavior, elapsed, hardware.gpio, chosen.finite);
@@ -490,6 +522,20 @@ static uint32_t led_worker_step(void)
 	if (envelope.next_ms < wait_ms) {
 		wait_ms = envelope.next_ms;
 	}
+#if CONFIG_LED_NETWORK_SYNC
+	if (chosen.network && behavior && !before_origin && color_override < 0) {
+		/* Receiver clock refinements do not notify the LED worker; relax
+		 * sync checks during long dark intervals while re-syncing before ON. */
+		uint32_t sync_cap = 250U;
+		if (envelope.value_pptt == 0 && !envelope.fading && wait_ms > 500U) {
+			uint32_t lead = wait_ms - 250U;
+			sync_cap = lead < 2000U ? lead : 2000U;
+		}
+		if (wait_ms > sync_cap) {
+			wait_ms = sync_cap;
+		}
+	}
+#endif
 	if (envelope.fading) {
 		/* Producer wakes must not shift the next absolute frame-grid deadline;
 		 * pixel BREATHE carry is spent once per successful visible slot. */
@@ -503,8 +549,8 @@ static uint32_t led_worker_step(void)
 	key = k_spin_lock(&led_lock);
 	bool shutdown = engine.quiesced;
 	bool cancelled = chosen.button_count
-		&& (!engine.active_event.present || engine.active_event.identity != chosen.identity
-			|| engine.active_event.event_id != engine.button_generation);
+		&& (!engine.active_event.base.present || engine.active_event.base.identity != chosen.identity
+			|| engine.active_event.base.event_id != engine.button_generation);
 	cancelled |= chosen.button_generation
 		&& (!engine.button_hold_active || chosen.button_generation != engine.button_generation
 			|| chosen.identity != engine.button_hold_identity);

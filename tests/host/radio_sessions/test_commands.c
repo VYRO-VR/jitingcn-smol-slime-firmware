@@ -6,60 +6,114 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <math.h>
+#include <stdarg.h>
+#include "connection/tracker_event_protocol.h"
+#include "../harness/include/atomic.h"
+static unsigned warning_count, rejected_events, event_notifications;
+static uint8_t rejected_kind, rejected_reason;
+static char last_warning[256];
+static void host_warning(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(last_warning, sizeof(last_warning), format, args);
+    va_end(args);
+    warning_count++;
+}
+static void cal_event_reject(uint8_t kind, uint8_t reason)
+{
+    rejected_events++;
+    rejected_kind = kind;
+    rejected_reason = reason;
+}
+static void tracker_events_notify(void) { event_notifications++; }
 #include "../led_feedback_stub.h"
 #ifndef CONFIG_SENSOR_TCAL_HEATED
 #define CONFIG_SENSOR_TCAL_HEATED 0
 #endif
 #define CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C 44
+#define CONFIG_CONNECTION_TDMA 1
+#ifndef CONFIG_CONNECTION_OVER_HID
 #define CONFIG_CONNECTION_OVER_HID 0
+#endif
+#define IS_ENABLED(option) 0
 #define USER_SHUTDOWN_ENABLED 0
 #define ESB_ST_PAIRING 0
 #define ESB_ST_RECOVERING 2
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define SYS_STATUS_CALIBRATION_RUNNING 2
+#define SYS_STATUS_USB_CONNECTED 4
 #define TX_ERROR_THRESHOLD 10
 #define WDT_CHANNEL_ESB 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define LOG_DBG(...) ((void)0)
-#define LOG_INF(...) ((void)0)
-#define LOG_WRN(...) ((void)0)
+static void host_info(const char *format, ...) {}
+#define LOG_INF(...) host_info(__VA_ARGS__)
+#define LOG_WRN(...) host_warning(__VA_ARGS__)
 #define LOG_ERR(...) ((void)0)
 static uint8_t received_remote_command, acked_remote_command;
-static uint16_t received_test_rate_tps, executing_test_rate_tps, acked_test_rate_tps;
-static uint8_t received_batch_rate_hz, executing_batch_rate_hz, acked_batch_rate_hz;
+static uint32_t received_test_rate_tps;
+static uint16_t acked_test_rate_tps;
+static uint8_t received_batch_rate_hz, acked_batch_rate_hz;
 static uint8_t received_metadata_mask, received_metadata_chunk, received_sens_auto_axis;
 static uint16_t received_metadata_token, received_sens_auto_revolutions;
 static bool metadata_echo_pending;
-static uint32_t received_channel_value;
-static uint32_t executing_channel_value, applied_channel;
+static uint32_t received_channel_value, applied_channel;
 static unsigned channel_calls;
 static int channel_control_set(int channel) { applied_channel = channel; ++channel_calls; return 0; }
-static float received_sens_data[3];
-static struct { uint8_t data[13], length; } rx_payload = {.length = 13};
+static int16_t received_sens_cdeg[3];
+static struct esb_payload { uint8_t data[13], length; } rx_payload = {.length = 13};
 static uint16_t sys_get_be16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
 static uint32_t sys_get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
-static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_t token) {}
+static unsigned metadata_requests;
+static uint8_t metadata_mask, metadata_chunk;
+static uint16_t metadata_token;
+static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_t token)
+{
+    metadata_requests++;
+    metadata_mask = mask;
+    metadata_chunk = chunk;
+    metadata_token = token;
+}
 static unsigned irq_depth;
-static inline unsigned irq_lock(void) { return irq_depth++; }
-static inline void irq_unlock(unsigned key) { assert(irq_depth == key + 1); irq_depth = key; }
+static void (*on_lock)(void), (*on_unlock)(void);
+static inline unsigned irq_lock(void) {
+    if (!irq_depth && on_lock) on_lock();
+    return irq_depth++;
+}
+static inline void irq_unlock(unsigned key) {
+    assert(irq_depth == key + 1);
+    irq_depth = key;
+    if (!key && on_unlock) on_unlock();
+}
+static unsigned battery_reset_calls;
+static int battery_reset_result;
+static int sys_reset_battery_tracker(void)
+{
+    assert(!irq_depth);
+    battery_reset_calls++;
+    return battery_reset_result;
+}
 static void receive_control(uint8_t flag);
 static void receive_stop(void);
 static bool inject_stop, replaced_shutdown, batch_active = true;
 static int64_t remote_command_receive_time = 1, now_ms = 1000;
 static uint8_t paired_addr[8];
-static struct { uint8_t paired_addr[8]; } retained_state, *retained = &retained_state;
+static struct { uint8_t paired_addr[8]; } retained_state, *const retained = &retained_state;
 static int esb_conn_state = 1;
 static uint32_t ping_failures, ping_success_streak;
-static bool ping_pending, ping_failed;
-static bool channel_wait_normal, channel_redirect_pending, channel_search;
+static bool ping_pending, ping_channel_confirm_sent;
+static bool channel_wait_normal, channel_search;
+static atomic_t channel_redirect_pending, channel_found, channel_heard;
 static bool channel_confirmed = true, channel_legacy_peer;
 static unsigned fw_info_requests, abort_requests;
 static void esb_ota_handle_query_info(void) { ++fw_info_requests; }
 static void esb_ota_request_abort(void) { ++abort_requests; }
 static bool radio_user_disabled;
+static uint32_t pairing_request;
 #define K_FOREVER 0
 static int esb_radio_lock;
 static void k_mutex_lock(int *lock, int timeout) {
@@ -73,7 +127,6 @@ static unsigned feeds, registrations, shutdown_calls, test_mode_changes;
 static unsigned stop_after = 120, reject_count;
 static int batch_result;
 static jmp_buf thread_stop;
-typedef void (*esb_remote_cmd_fn)(void);
 static int64_t k_uptime_get(void) { return now_ms; }
 static int watchdog_register_thread(int channel, int timeout) { registrations++; return 0; }
 #define SYS_REBOOT_COLD 0
@@ -95,21 +148,64 @@ static void k_msleep(int ms)
     }
     if (feeds >= stop_after) longjmp(thread_stop, 1);
 }
-static void clocks_request_start(int delay) {}
-static void clock_init_external_async(void) {}
-static void esb_pair(void) { assert(false); }
-static void esb_initialize(bool init) {}
+static int clocks_start(void) { assert(esb_radio_lock && !radio_user_disabled); return 0; }
+static unsigned pair_attempts;
+static int64_t first_attempt;
+static void esb_pair(bool allow_automatic_pair)
+{
+    if (!pair_attempts++) {
+        first_attempt = now_ms;
+        return;
+    }
+    assert(now_ms - first_attempt == 100);
+    esb_conn_state = 1;
+}
 static bool test_mode_get(void) { return false; }
-static bool get_status(int status) { return false; }
+static int get_status(int status) { return 0; }
 static void set_status(int status, bool value) {}
 static int get_ping_interval_ms(void) { return 997; }
 int sys_command_shutdown(void);
 static int connection_set_data_collection_batch(bool enabled, uint16_t rate)
 {
+#ifdef HOST_CAPABILITY_MATRIX
+    batch_calls++;
+    last_batch_enabled = enabled;
+    last_batch_rate = rate;
+#endif
     if (!enabled) { batch_active = false; return 0; }
     return batch_result;
 }
-static void test_mode_set(bool active) { test_mode_changes++; }
+static int tdma_command_result;
+static bool tdma_command_on;
+static int tdma_user_set_enabled(bool enabled)
+{
+    tdma_command_on = enabled;
+    return tdma_command_result;
+}
+static unsigned char private_profile;
+static unsigned char tdma_profile_get(void) { return private_profile; }
+static bool private_staged;
+static bool tdma_profile_staged(void) { return private_staged; }
+static bool ota_suppressed;
+static void connection_set_ota_suppressed(bool enable) { ota_suppressed = enable; }
+#if CONFIG_CONNECTION_RAW_COLLECTION
+static unsigned raw_stop_calls;
+static void connection_stop_raw_collection(void)
+{
+    raw_stop_calls++;
+#ifdef HOST_CAPABILITY_MATRIX
+    if (raw_enabled) connection_set_data_collection(false);
+    if (last_batch_enabled) connection_set_data_collection_batch(false, 0);
+#else
+    batch_active = false;
+#endif
+}
+#endif
+#ifndef HOST_CAPABILITY_MATRIX
+static unsigned data_collect_calls;
+static int data_collect_result;
+static int connection_set_data_collection(bool enable) { (void)enable; data_collect_calls++; return data_collect_result; }
+#endif
 static void reboot_counter_write(int count) {}
 static bool sys_exit_feedback_allowed(bool reboot) { (void)reboot; return false; }
 static int sys_request_system_off(void)
@@ -141,12 +237,24 @@ static int sys_request_WOM_now(void)
     ++wom_enter_calls;
     return wom_enter_error;
 }
-static uint16_t test_mode_get_target_tps(void) { return 250; }
+static uint16_t target_tps = 250;
+static uint16_t test_mode_get_target_tps(void) { return target_tps; }
+static void test_mode_set_target_tps(uint16_t tps) { assert(!irq_depth); target_tps = tps; }
+static void test_mode_user_set(bool enable) { ++test_mode_changes; }
+static uint16_t test_mode_effective_tps(void) { return target_tps; }
+static uint16_t tdma_frame_ticks_get(void) { return 32; }
+static float applied_sensitivity[3];
+static int sensor_calibration_set_sensitivity(const float degrees[3])
+{
+    assert(!irq_depth);
+    memcpy(applied_sensitivity, degrees, sizeof(applied_sensitivity));
+    return 0;
+}
 static uint16_t connection_get_data_collection_batch_rate(void) { return 100; }
 static void esb_wom_receive(uint16_t minutes, uint16_t token);
 static void esb_wom_reset(void);
 static void esb_clear_time_sync_state(void) {}
-static void tdma_set_enabled(bool enabled) { (void)enabled; }
+static void esb_presence_reset(void) {}
 static void connection_request_ping_resync(void) {}
 static uint16_t wom_timeout_get_minutes(void) { ++wom_queries; return wom_minutes; }
 static int wom_timeout_set_minutes(uint16_t minutes)
@@ -165,14 +273,63 @@ static int wom_timeout_set_minutes(uint16_t minutes)
     wom_minutes = minutes ? minutes : wom_default_minutes;
     return 0;
 }
+#define HOST_ESB_OWNER
+#include "relay_off.h"
+#define K_MSEC(ms) (ms)
+static bool esb_wake_sem;
+static bool pair_provisional;
+static int64_t pair_confirm_deadline;
+static void k_sem_give(bool *sem) { *sem = true; }
+static void k_sem_take(bool *sem, unsigned ms)
+{
+    assert(!irq_depth && ms < 10000);
+    if (*sem) ms = 0;
+    *sem = false;
+    k_msleep(ms);
+}
+#ifndef HOST_CAPABILITY_MATRIX
+#define CONFIG_SENSOR_USE_SENS_CALIBRATION 1
+#define CONFIG_SOC_SERIES_NRF54L 1
+#define CONFIG_CONNECTION_RELAY 1
+static uint8_t sens_axis;
+static uint16_t sens_revolutions;
+static unsigned sens_calls;
+static int sensor_request_calibration_sens(uint8_t axis, uint16_t revolutions)
+{
+    assert(!irq_depth);
+    ++sens_calls;
+    sens_axis = axis;
+    sens_revolutions = revolutions;
+    return 0;
+}
+static bool clock_status, busy, esb_initialized;
+static int64_t last_tx_time;
+static bool esb_is_idle(void) { return !busy; }
+static bool connection_get_data_collection(void) { return false; }
+static void clocks_stop(void) { assert(!irq_depth && !busy); clock_status = false; }
+static unsigned relay_wakes;
+#define relay_wake() (++relay_wakes)
+static uint32_t own_pong_time;
+static unsigned connection_wakes;
+static void connection_signal_wake(void) { ++connection_wakes; }
+static struct link_inputs host_link_inputs(uint32_t now)
+{
+    return (struct link_inputs){.own_pong_age_ms = now - own_pong_time,
+                                .heard_age_ms = LINK_AGE_NEVER, .relayed_age_ms = LINK_AGE_NEVER};
+}
+#define esb_link_inputs_locked host_link_inputs
+#endif
 #include "commands.inc"
 
 static void run_shutdown(unsigned rejected)
 {
     feeds = registrations = shutdown_calls = 0;
     reject_count = rejected;
-    acked_remote_command = ESB_PONG_FLAG_NORMAL;
-    received_remote_command = ESB_PONG_FLAG_SHUTDOWN;
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    uint32_t before = led_test_identity;
+    receive_control(ESB_PONG_FLAG_SHUTDOWN);
+    assert(led_test_identity == before);
+    now_ms += 100;
     int64_t start = now_ms;
     if (setjmp(thread_stop) == 0) {
         esb_thread();
@@ -180,6 +337,8 @@ static void run_shutdown(unsigned rejected)
     }
     assert(registrations == 1 && feeds == stop_after);
     assert(shutdown_calls == rejected + 1);
+    assert(shutdown_feedback_generation == remote_command_generation);
+    assert(led_test_identity == before + 3);
     assert(acked_remote_command == ESB_PONG_FLAG_SHUTDOWN);
     assert(now_ms - start > 10000);
 }
@@ -293,10 +452,10 @@ static void test_wom_transactions(void)
     run_wom_owner();
     assert(wom_writes == 3 && esb_get_ping_ack_flag() == ESB_PING_FLAG_CHANNEL_CONFIRM);
     channel_confirmed = true;
-    channel_redirect_pending = true;
+    atomic_set(&channel_redirect_pending, true);
     run_wom_owner();
     assert(wom_writes == 3);
-    channel_redirect_pending = false;
+    atomic_set(&channel_redirect_pending, false);
     run_wom_owner();
     expect_wom(ESB_PING_FLAG_WOM_RESULT, 35791, 8);
     receive_control(ESB_PONG_FLAG_DATA_COLLECT_METADATA);
@@ -348,7 +507,14 @@ static void test_wom_transactions(void)
     request_wom(0, 1); run_wom_owner();
     expect_wom(ESB_PING_FLAG_WOM_RESULT, 20, 1);
     /* A detected restart retires even an unconsumed/error response. */
+    g_last_rx_raw_ticks = 123456;
+    channel_wait_normal = false; atomic_set(&channel_found, true);
+    channel_confirmed = true; channel_legacy_peer = true;
+    memcpy(&rx_payload.data[3], (uint8_t[]){0, 0, 4, 210}, 4);
     assert(host_receiver_restart() == 1);
+    assert(strcmp(last_warning, "Receiver clock restart detected old=123456 new=1234 count=1") == 0);
+    assert(channel_wait_normal && !atomic_get(&channel_found) && !channel_confirmed && !channel_legacy_peer);
+    channel_wait_normal = false; channel_confirmed = true;
     assert(!wom_command.cached && !wom_command.response_pending);
     wom_minutes = 30;
     request_wom(0, 1); run_wom_owner();
@@ -430,10 +596,10 @@ static void test_wom_enter(void)
     run_wom_owner();
     assert(wom_enter_calls == 0);
     channel_confirmed = true;
-    channel_redirect_pending = true;
+    atomic_set(&channel_redirect_pending, true);
     run_wom_owner();
     assert(wom_enter_calls == 0 && !wom_command.response_pending);
-    channel_redirect_pending = false;
+    atomic_set(&channel_redirect_pending, false);
     run_wom_owner();
     expect_wom(ESB_PING_FLAG_WOM_RESULT, ESB_WOM_ENTER, 300);
     assert(wom_enter_calls == 1 && wom_minutes == 0);
@@ -483,8 +649,124 @@ static void test_wom_enter(void)
     puts("commands: deferred WOM entry admission, terminal errors and action-only duplicate cache");
 }
 
+
+#ifndef HOST_CAPABILITY_MATRIX
+static void replace_command(void)
+{
+    assert(!irq_depth);
+    on_lock = on_unlock = NULL;
+    received_sens_auto_axis = 2;
+    received_sens_auto_revolutions = 7;
+    remote_command_receive_time = now_ms;
+    ++remote_command_generation;
+}
+
+static void test_owner_deadlines(void)
+{
+    unsigned idle = esb_idle_wait_ms(0);
+    assert(idle > 1100 && idle < 10000);
+    esb_conn_state = ESB_ST_PAIRING;
+    esb_signal_wake();
+    stop_after = 3;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(pair_attempts == 2 && esb_conn_state != ESB_ST_PAIRING);
+    pair_provisional = true;
+    pair_confirm_deadline = now_ms + 17;
+    assert(esb_idle_wait_ms(0) == 17 && !connection_wakes);
+    now_ms += 17;
+    assert(esb_idle_wait_ms(0) == idle && connection_wakes == 1);
+    pair_provisional = false;
+
+    ping_pending = true;
+    ping_send_time = now_ms;
+    assert(esb_idle_wait_ms(0) == 898);
+    now_ms += 897;
+    esb_ping_timeout(now_ms);
+    assert(ping_pending && esb_idle_wait_ms(0) == 1);
+    esb_ping_timeout(++now_ms);
+    assert(!ping_pending && ping_failures == 1);
+    ping_failures = 0;
+
+    unsigned key = irq_lock();
+    clock_status = true;
+    esb_clock_started_locked();
+    irq_unlock(key);
+    assert(esb_idle_wait_ms(0) == 3001);
+    now_ms += 3001;
+    busy = true;
+    feeds = 0;
+    stop_after = 1;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(clock_status && esb_idle_wait_ms(0) > 0);
+    busy = false;
+    feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(!clock_status);
+
+    esb_initialized = true;
+    now_ms = UINT32_MAX - 400;
+    own_pong_time = now_ms;
+    assert(esb_idle_wait_ms(0) == 1100 && !relay_wakes);
+    now_ms += 1099;
+    assert(esb_idle_wait_ms(0) == 1 && !relay_wakes);
+    ++now_ms;
+    assert(esb_idle_wait_ms(0) == idle && relay_wakes == 1);
+    assert(esb_idle_wait_ms(0) == idle && relay_wakes == 1);
+    channel_wait_normal = true;
+    assert(esb_idle_wait_ms(0) == idle && relay_wakes == 1);
+    channel_wait_normal = false;
+    assert(esb_idle_wait_ms(0) == idle && relay_wakes == 2);
+    esb_initialized = false;
+
+    receive_control(ESB_PONG_FLAG_SENS_AUTO);
+    remote_command_receive_time = 0;
+    esb_remote_process();
+    assert(!sens_calls && esb_idle_wait_ms(0) == idle);
+    remote_command_receive_time = now_ms;
+    received_sens_auto_axis = 1;
+    received_sens_auto_revolutions = 4;
+    assert(esb_idle_wait_ms(0) == 100);
+    now_ms += 100;
+    atomic_set(&channel_redirect_pending, 1);
+    assert(esb_idle_wait_ms(0) == idle);
+    esb_remote_process();
+    assert(!sens_calls);
+    atomic_set(&channel_redirect_pending, 0);
+    on_lock = replace_command;
+    esb_remote_process();
+    assert(!sens_calls && esb_idle_wait_ms(0) == 100);
+    now_ms += 100;
+    received_sens_auto_axis = 1;
+    received_sens_auto_revolutions = 4;
+    on_unlock = replace_command;
+    esb_remote_process();
+    assert(sens_calls == 1 && sens_axis == 1 && sens_revolutions == 4);
+    assert(acked_remote_command == ESB_PONG_FLAG_NORMAL);
+    now_ms += 100;
+    esb_remote_process();
+    assert(sens_calls == 2 && sens_axis == 2 && sens_revolutions == 7);
+    assert(acked_remote_command == ESB_PONG_FLAG_SENS_AUTO);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_OTA_QUERY_INFO);
+    assert(esb_idle_wait_ms(0) == 0);
+    esb_remote_process();
+    assert(fw_info_requests == 1 && esb_idle_wait_ms(0) == idle);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    fw_info_requests = 0;
+    stop_after = 120;
+}
+#endif
+
 int main(void)
 {
+#ifndef HOST_CAPABILITY_MATRIX
+    test_owner_deadlines();
+#endif
+    const struct esb_remote_args args = {0};
+    tdma_command_result = -EBUSY;
+    assert(esb_remote_command_execute(ESB_PONG_FLAG_TDMA_OFF, &args) == -EBUSY && !tdma_command_on);
+    tdma_command_result = 0;
+    assert(esb_remote_command_execute(ESB_PONG_FLAG_TDMA_ON, &args) == 0 && tdma_command_on);
     run_shutdown(0);
     run_shutdown(3);
     /* Terminal rate refusal is consumed, but must not prevent an explicit OFF. */
@@ -499,7 +781,51 @@ int main(void)
     receive_control(ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
     now_ms += 100; feeds = 0;
     if (setjmp(thread_stop) == 0) esb_thread();
-    assert(!batch_active && test_mode_changes == 1);
+    assert(!batch_active && test_mode_changes == 0);
+
+#ifndef HOST_CAPABILITY_MATRIX
+    /* A collection start refused in the relay profile is consumed once
+     * and does not start by itself after the profile ends. */
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; stop_after = 3; private_profile = 1;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON && !data_collect_calls);
+    private_profile = 0; now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(!data_collect_calls && test_mode_changes == 0);
+    /* A staged private layout refuses too: collection must not straddle activation. */
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; private_staged = true;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON && !data_collect_calls);
+    private_staged = false;
+    puts("commands: collection start refused in (or staged into) the relay profile is final");
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; data_collect_result = -EBUSY;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON);
+    assert(data_collect_calls == 1 && test_mode_changes == 0);
+    data_collect_result = 0;
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_OTA_SUPPRESS);
+    now_ms += 100; feeds = 0; batch_active = true;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_OTA_SUPPRESS);
+    assert(ota_suppressed && raw_stop_calls == 2 && !batch_active && test_mode_changes == 0);
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_OTA_SUPPRESS);
+    now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_OTA_SUPPRESS);
+    assert(raw_stop_calls == 3 && test_mode_changes == 0);
+    ota_suppressed = false;
+#endif
 
     /* A newer PONG may replace a refused shutdown during its next LED delay. */
     receive_control(ESB_PONG_FLAG_NORMAL);
@@ -596,7 +922,39 @@ int main(void)
     now_ms += 100; feeds = 0;
     if (setjmp(thread_stop) == 0) esb_thread();
     assert(abort_requests == 1);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    battery_reset_result = -EIO;
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 0);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 1);
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 1);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    battery_reset_result = 0;
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_RESET_BAT && battery_reset_calls == 2);
+    receive_control(ESB_PONG_FLAG_NORMAL);
     test_wom_transactions();
     test_wom_enter();
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_SENS_SET);
+    memcpy(received_sens_cdeg, (int16_t[]){-125, 50, 375}, sizeof(received_sens_cdeg));
+    now_ms += 100;
+    esb_remote_process();
+    assert(acked_remote_command == ESB_PONG_FLAG_SENS_SET);
+    assert(applied_sensitivity[0] == -1.25f && applied_sensitivity[1] == 0.5f && applied_sensitivity[2] == 3.75f);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    rx_payload.data[8] = 1;
+    rx_payload.data[9] = 44;
+    receive_control(ESB_PONG_FLAG_TEST_MODE_ON);
+    now_ms += 100;
+    esb_remote_process();
+    assert(test_mode_changes == 1 && target_tps == 300);
+    assert(acked_remote_command == ESB_PONG_FLAG_TEST_MODE_ON && acked_test_rate_tps == 300);
     return 0;
 }

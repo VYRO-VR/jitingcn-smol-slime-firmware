@@ -37,6 +37,8 @@ enum led_style {
 	LED_STYLE_EXIT,
 	LED_STYLE_MANUAL_EXIT,
 	LED_STYLE_BUTTON_HOLD,
+	LED_STYLE_STARTUP,
+	LED_STYLE_TEST_DOUBLE,
 	LED_STYLE_COUNT
 };
 enum led_role {
@@ -52,6 +54,7 @@ enum led_role {
 /* Fade samples use the monotonic wall-clock grid, not producer wake times. */
 #define LED_FRAME_MS 5U
 #define LED_MANUAL_EXIT_VISUAL_MS 1500U
+#define LED_STARTUP_VISUAL_MS 1200U
 /* Fresh finite feedback needs a whole terminal-length black pause, including
  * replacement of a partly visible acknowledgement by an actual terminal. */
 #define LED_FEEDBACK_START_GAP_MS 600U
@@ -92,13 +95,13 @@ struct led_envelope led_timeline_behavior(
 );
 
 struct led_selection {
-	enum led_semantic semantic;
-	enum led_owner owner;
 	uint32_t origin_ms;
 	uint32_t identity;
 	uint32_t next_ms;
 	uint32_t button_count;
 	uint32_t button_generation; /* physical-hold provenance, zero otherwise */
+	uint8_t semantic;
+	uint8_t owner;
 	uint8_t priority;
 	bool finite;
 	bool network;

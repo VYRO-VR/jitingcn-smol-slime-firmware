@@ -73,8 +73,7 @@ struct sens_cal_report {
 #define SENS_CAL_SCALE_Q12_SHIFT 12
 
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
-/* Gyro sensitivity / scale calibration (from calibration.c). */
-void sensor_calibrate_sens(void);
+void sensor_calibrate_sens(uint8_t axis, uint16_t revolutions);
 
 /* Snapshot of the current (or most recent) run. Safe to call from any thread. */
 void sens_cal_get_report(struct sens_cal_report *out);

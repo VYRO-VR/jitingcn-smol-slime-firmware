@@ -16,7 +16,7 @@
 #include "event_probe.h"
 void tracker_events_sensor_invalidate(uint8_t reason) { (void)reason; }
 static struct host_retained retained_storage;
-struct host_retained *retained = &retained_storage;
+struct host_retained *const retained = &retained_storage;
 void sensor_tcal_clear_doffset(void)
 {
 	retained->bootCalState.doffset_valid = false;
@@ -40,16 +40,39 @@ static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static bool hold_write, write_entered, clear_waiting, release_write;
 static atomic_t main_suspended;
 static atomic_t output_ready;
+static int64_t last_mag_fusion_ticks;
 static bool main_ok = true;
-static int sensor_thread_id;
+static int sensor_thread_id, calibration_thread_id, power_thread_id;
+static int *sensor_suspend_owner = &calibration_thread_id;
+static int *k_current_get(void) { return &calibration_thread_id; }
+static K_MUTEX_DEFINE(sensor_lifecycle_lock);
+enum sensor_thread_role { SENSOR_THREAD_NONE, SENSOR_THREAD_SCAN, SENSOR_THREAD_LOOP };
+static enum sensor_thread_role sensor_thread_role = SENSOR_THREAD_LOOP;
+struct k_sem { unsigned count; };
+static struct k_sem sensor_loop_gate;
 static unsigned resumes;
 #define WDT_CHANNEL_SENSOR 0
 #define BUILD_TIMESTAMP 1234
 #define LOG_INF(...) ((void)0)
 #define printk(...) ((void)0)
+static void sensor_tcal_lock(void) {}
+static void sensor_tcal_unlock(void) {}
+static void sensor_tcal_refresh_model(void) {}
+static void tcal_accum_request_reset(void) {}
+static void retained_reset(void)
+{
+	memset(retained, 0, sizeof(*retained));
+	for (unsigned i = 0; i < 3; i++) retained->gyroSensScale[i] = 1.0f;
+	retained->build_timestamp = BUILD_TIMESTAMP;
+}
 
 static void watchdog_resume(int channel) { (void)channel; }
-static void k_thread_resume(int *thread) { (void)thread; resumes++; }
+static void k_sem_give(struct k_sem *sem)
+{
+	assert(last_mag_fusion_ticks == 0);
+	sem->count++;
+	resumes++;
+}
 
 /* Semantic LED leaves. Submission is observed per semantic so the fixture can
  * assert the reset-all receipt without reimplementing LED policy. */
@@ -109,7 +132,7 @@ void sensor_calibration_invalidate_kind(int kind)
 	(void)kind;
 }
 
-/* Warm storage leaves: BMI storage wrapping and guarded writes call these. */
+/* Warm storage leaves used by guarded calibration writes. */
 void sys_warm_transaction_begin(void)
 {
 }
@@ -172,6 +195,8 @@ void retained_update(void) {}
 void host_log_error(const char *format, ...) { (void)format; errors++; }
 void host_log_warning(const char *format, ...) { (void)format; }
 static bool sys_nvs_init(void) { nvs_init = true; return true; }
+static void sys_battery_full_reset_begin(void) {}
+static void sys_battery_full_reset_end(bool cleared) { (void)cleared; }
 static int nvs_clear(int *storage)
 {
 	(void)storage;
@@ -225,7 +250,7 @@ static void test_clear_queued_bias(void)
 	led_results[LED_SUCCESS] = 0;
 	led_results[LED_APPLIED_NOT_SAVED] = 0;
 	struct led_token token = led_begin(LED_OWNER_IMU, led_request_id());
-	assert(sensor_calibration_commit_bias(zero, gyro, true, 51, token, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(gyro, true, 51, token, 0, 0) == 0);
 	assert(event_count == 0);
 	assert(sensor_calibration_reset_imu() == -EBUSY);
 	/* Confirmation is owned by the console; this call is already authorized. */
@@ -239,7 +264,7 @@ static void test_clear_queued_bias(void)
 	assert(led_results[LED_SUCCESS] == 0 && led_results[LED_APPLIED_NOT_SAVED] == 0);
 	/* It also invalidates every collector accepted before the barrier. */
 	assert(led_invalidations >= 1);
-	assert(sensor_calibration_commit_bias(zero, zero, true, 0, (struct led_token){0}, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(zero, true, 0, (struct led_token){0}, 0, 0) == 0);
 }
 
 static void test_clear_applied_matrix(void)
@@ -277,7 +302,7 @@ static void *clear_thread(void *unused)
 
 static void test_clear_waits_for_persisting_transaction(void)
 {
-	assert(sensor_calibration_commit_bias(zero, gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
 	assert(sensor_calibration_apply_pending() == SENSOR_CALIBRATION_BIAS_CHANGED);
 	sensor_calibration_fusion_applied();
 	hold_write = true;
@@ -308,7 +333,7 @@ static void test_failed_clear_reports_error_and_releases_barrier(void)
 {
 	clear_error = -EIO;
 	retained->gyroBias[0] = 8.0f;
-	assert(sensor_calibration_commit_bias(zero, gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
 	assert(sys_clear() == -EIO);
 	assert(errors == 1 && clears == 0);
 	assert(retained->gyroBias[0] == 8.0f);
@@ -328,12 +353,14 @@ static void test_unavailable_consumer_and_recovery(void)
 	assert(writes == 0);
 	atomic_set(&main_suspended, true);
 	main_ok = false; // actual resume after failed init cannot open admission
+	last_mag_fusion_ticks = 123;
 	main_imu_resume();
 	assert(sensor_calibration_reset_imu() == -EAGAIN);
 	atomic_set(&main_suspended, true);
+	sensor_suspend_owner = k_current_get();
 	main_ok = true;
 	main_imu_resume();
-	assert(sensor_calibration_commit_bias(zero, gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
 	/* Accepted before consumer loss: preserve until successful recovery/drain,
 	 * but report unavailable rather than indefinitely returning busy. */
 	sensor_calibration_set_consumer_ready(false);
@@ -348,15 +375,18 @@ static void test_unavailable_consumer_and_recovery(void)
 	assert(sensor_calibration_reset_imu() == 0);
 }
 
-static void test_bmi_resume_cannot_reopen_terminal_gate(void)
+static void test_nonowner_resume_cannot_reopen_terminal_gate(void)
 {
-	assert(sensor_calibration_commit_bias(zero, gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
+	assert(sensor_calibration_commit_bias(gyro, true, 0, (struct led_token){0}, 0, 0) == 0);
 	sensor_calibration_prepare_power_down();
 	assert(retained->gyroBias[0] == 4.0f);
 	assert(retained->fusion_id == 0);
 	atomic_set(&main_suspended, true);
-	main_imu_resume(); // real caller used by late BMI cleanup
-	assert(resumes == 1);
+	sensor_suspend_owner = &power_thread_id;
+	last_mag_fusion_ticks = 123;
+	main_imu_resume(); // another caller cannot release the power owner's stop
+	assert(resumes == 0 && atomic_get(&main_suspended));
+	assert(last_mag_fusion_ticks == 123);
 	assert(sensor_calibration_reset_imu() == -ESHUTDOWN);
 	assert(sensor_calibration_reset_accel() == -ESHUTDOWN);
 	assert(sys_clear() == 0); // reset barrier must not reopen the terminal gate
@@ -390,7 +420,7 @@ int main(void)
 	isolated(test_clear_waits_for_persisting_transaction);
 	isolated(test_failed_clear_reports_error_and_releases_barrier);
 	isolated(test_unavailable_consumer_and_recovery);
-	isolated(test_bmi_resume_cannot_reopen_terminal_gate);
+	isolated(test_nonowner_resume_cannot_reopen_terminal_gate);
 	puts("Actual reset-all/resume and calibration lifecycle regressions passed");
 	return 0;
 }

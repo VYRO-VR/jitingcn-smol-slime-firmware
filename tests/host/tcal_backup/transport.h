@@ -1,6 +1,6 @@
 /* UART/kernel leaves only; editor, lifecycle and worker come from console.c. */
 #include <setjmp.h>
-#define USB_EXISTS 1
+#define USB_CONSOLE_IS_CDC 1
 #define UART_CONSOLE_EXISTS 0
 #define CONFIG_CONSOLE_INPUT_MAX_LINE_LEN 128
 #define CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER "test"
@@ -27,6 +27,10 @@ static void k_thread_create(struct k_thread *t, void *s, size_t n, k_thread_entr
 static jmp_buf worker_idle;
 struct k_msgq { unsigned char *data; size_t size, capacity, head, count; };
 #define K_MSGQ_DEFINE(name,size,depth,alignment) static unsigned char name##_storage[(size)*(depth)]; static struct k_msgq name={name##_storage,size,depth,0,0}
+#define __noinit
+#define __aligned(n) __attribute__((aligned(n)))
+#define STRUCT_SECTION_ITERABLE(type, name) struct type name
+#define Z_MSGQ_INITIALIZER(name, buffer, size, depth) {(unsigned char *)(buffer), size, depth, 0, 0}
 static int k_msgq_put(struct k_msgq *q,const void *m,int timeout) {
     assert(timeout==K_NO_WAIT); if(q->count==q->capacity)return -ENOMSG;
     size_t slot=(q->head+q->count++)%q->capacity; memcpy(q->data+slot*q->size,m,q->size);return 0;
@@ -37,7 +41,7 @@ static int k_msgq_get(struct k_msgq *q,void *m,int timeout) {
     memcpy(m,q->data+q->head*q->size,q->size);q->head=(q->head+1)%q->capacity;q->count--;return 0;
 }
 struct k_sem { unsigned count, limit; };
-#define K_SEM_DEFINE(name,initial,maximum) static struct k_sem name={initial,maximum}
+#define K_SEM_DEFINE(name,initial,maximum) struct k_sem name={initial,maximum}
 static void k_sem_give(struct k_sem *s) { if(s->count<s->limit)s->count++; }
 static int k_sem_take(struct k_sem *s,int timeout) {
     if(s->count){s->count--;return 0;} if(timeout!=K_NO_WAIT)longjmp(worker_idle,1);return -EAGAIN;
@@ -63,17 +67,41 @@ static void strtolower(char *p){for(;*p;p++)*p=(char)tolower((unsigned char)*p);
 static bool console_feedback_enabled;
 static uint32_t console_command_input_generation;
 static void console_reset_cancel(void){}
-static void console_reject(void){}
-static bool console_reset_armed;
+#if !ACTUAL_OWNERSHIP
+#define LED_OWNER_SYSTEM 2
+static int led_request_id(void){return 1;}
+static int led_event_id(void){return 1;}
+static void led_request_event(int owner,int request,int event,int result){
+    (void)owner;(void)request;(void)event;if(result==LED_REJECTED)console_rejected++;
+}
+#endif
 static void console_thread(void);
 static int console_serial_start(void);
 static void console_serial_close(void);
 static void console_serial_stop(void);
-struct console_cmd { const char *name; void (*fn)(size_t,char **); };
-static void backup_dispatch(size_t argc,char **argv){sensor_tcal_backup_command(argc,argv,console_command_input_generation);}
-static const struct console_cmd backup_command={"tcal",backup_dispatch};
-static const struct console_cmd *console_find_command(const char *name){return strcmp(name,"tcal")==0?&backup_command:NULL;}
-static bool console_command_mutates(const struct console_cmd *c,size_t n,char **a){(void)c;(void)n;(void)a;return false;}
+static void console_unrelated_command(size_t argc,char **argv){(void)argc;(void)argv;}
+static int sensor_tcal_set_enabled(bool enabled){tcal_compensation_enabled=enabled;return 0;}
+static bool sensor_tcal_get_enabled(void){return tcal_compensation_enabled;}
+static void sensor_tcal_status(void){}
+#if !ACTUAL_OWNERSHIP
+static bool sensor_tcal_get_auto_calibration(void){return false;}
+#endif
+static void sensor_tcal_set_auto_calibration(bool enabled){(void)enabled;}
+static void cmd_reset_tcal(void){}
+#if !ACTUAL_OWNERSHIP
+static int sensor_tcal_remove_point(int index){(void)index;return 0;}
+#endif
+static void sensor_tcal_test_methods(float temperature){(void)temperature;}
+static bool sensor_tcal_needs_nearby_point(float temperature,float *closest,float *distance){
+    (void)temperature;*closest=0;*distance=0;return false;
+}
+static void sensor_boot_cal_set_enabled(bool enabled){retained->bootCalState.enabled=enabled;}
+#if CONFIG_SENSOR_TCAL_HEATED
+#define CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C 42.0f
+static int sensor_tcal_heated_start(float target){(void)target;return 0;}
+static int sensor_tcal_heated_stop(void){return 0;}
+static void sensor_tcal_heated_report(void){}
+#endif
 #include "console_production.inc"
 static void run_worker(void){assert(!in_irq);if(setjmp(worker_idle)==0)console_thread();}
 static void receive(const char *text){

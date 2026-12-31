@@ -9,7 +9,18 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness/python'))
-from c_extract import extract_block as block
+from c_extract import (
+    connection_sources,
+    esb_sources,
+    extract_block as block,
+    extract_declaration_from_files as declaration,
+    extract_define_from_files as define,
+    extract_from_files,
+    extract_match,
+    extract_typedef_from_files,
+)
+from connection_extract import connection_function, suppression, telemetry
+from esb_extract import boot_section, clock_section
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[2] / "src"
@@ -17,24 +28,38 @@ SOURCE = Path(os.environ.get("RADIO_SOURCE_ROOT", SRC))
 
 
 def function(source, name):
-    return block(source, rf"^(?:static )?(?:bool|int|void|uint8_t|uint16_t) {re.escape(name)}\([^;]*?\)\n\{{")
+    extract = block if isinstance(source, str) else extract_from_files
+    return extract(source, rf"^(?:static )?(?:bool|int|void|uint8_t|uint16_t|uint32_t|int64_t) {re.escape(name)}\([^;{{]*?\)\s*\{{")
 
-esb = (SOURCE / "connection/esb.c").read_text()
-connection = (SOURCE / "connection/connection.c").read_text()
+
+esb = esb_sources(primary=SOURCE / "connection/esb.c")
+connection = connection_sources(primary=SOURCE / "connection/connection.c")
+pong = block(function(esb, "esb_receive_pong"), r"^\tif \(payload->data\[0\] == ESB_PONG_TYPE\) \{")
+restart = block(pong, r"^\t+if \(receiver_clock_restarted\) \{")
+snapshot = (SOURCE / "connection/sensor_data_snapshot.h").read_text()
+snapshot_types = (
+    block(snapshot, r"^enum sensor_stream \{", True) + "\n"
+    + block(snapshot, r"^typedef struct sensor_data_capture \{") + " sensor_data_capture_t;\n"
+    + extract_from_files(connection, r"^enum\s+sub_packet_type\s*\{", True)
+)
 header = (SRC / "connection/esb.h").read_text()
 constants = "\n".join(re.findall(r"^#define (?:ESB_|PING_INTERVAL_MS)[^\n]*", header, re.MULTILINE))
-wom_state = block(esb, r"^static struct \{(?=\n\tuint16_t minutes, token;)") + " wom_command;"
-payload = constants + "\n" + "\n".join(re.findall(r"^static struct esb_payload tx_payload = .*;", esb, re.MULTILINE))
-payload += "\n" + wom_state + "\n" + function(esb, "esb_wom_prepare_ping")
-clocked_writer = re.search(r"^static int esb_write_clocked\(", esb, re.MULTILINE)
-if clocked_writer:
-    payload += "\nstatic atomic_t tx_clock_users;\n"
-payload += "\n" + function(esb, "clocks_stop")
-if clocked_writer:
-    payload += "\n" + function(esb, "esb_release_tx_clock")
+wom_state = declaration(esb, "wom_command")
+payload = "static unsigned char profile; static unsigned char tdma_profile_get(void) { return profile; }\n" + constants
+if esb.has(r"^static struct esb_payload tx_payload\s*="):
+    payload += "\n" + declaration(esb, "tx_payload")
+payload += "\n" + wom_state + "\n" + function(esb, "esb_wom_reset")
+payload += "\n" + function(esb, "esb_wom_prepare_ping")
+payload += "\n" + function(esb, "esb_reset_receiver")
+payload += "\n" + clock_section(esb)
+payload += "\n" + function(esb, "esb_queue_ping")
+payload += "\n" + function(esb, "esb_prepare_ping")
+if esb.has(r"^static int esb_write_clocked\([^;{]*\)\s*\{"):
+    payload += "\n" + declaration(esb, "esb_pre_jitter_done")
+    payload += "\n" + function(esb, "esb_submit_guarded")
     payload += "\n" + function(esb, "esb_write_clocked")
 payload += "\n" + function(esb, "esb_write")
-if re.search(r"^int esb_write_ping\(", esb, re.MULTILINE):
+if esb.has(r"^int esb_write_ping\([^;{]*\)\s*\{"):
     payload += "\n" + function(esb, "esb_write_ping")
     payload += """
 static int host_send_ping(uint8_t *data, bool force)
@@ -53,114 +78,216 @@ static int host_send_ping(uint8_t *data, bool force)
 }
 """
 # Run the actual TX_SUCCESS case, not a stub for its clock release decision.
-start = esb.index("\tcase ESB_EVENT_TX_SUCCESS:") + len("\tcase ESB_EVENT_TX_SUCCESS:")
-end = esb.index("\n\t\tbreak;", start)
+handler = function(esb, "event_handler")
+events = block(handler, r"^\tswitch \(event->evt_id\)\s*\{")
+tx_success = extract_match(events, r"(?s)(?<=case ESB_EVENT_TX_SUCCESS:).*?(?=^\t\tbreak;\s*case ESB_EVENT_TX_FAILED:)")
 payload += """
 static void host_tx_success(void)
 {
-""" + esb[start:end] + """
+""" + tx_success + """
 }
 """
+payload += "\nstatic void host_receiver_restart_body(unsigned *detections, unsigned *continued) {\n"
+payload += "bool receiver_clock_restarted = true;\n#define receiver_restart_detections (*detections)\n"
+payload += "uint32_t g_last_rx_raw_ticks = 123456, ping_rx_ticks = 1234;\n"
+payload += restart + "\n*continued = 1;\n#undef receiver_restart_detections\n}\n"
+payload += "static unsigned host_receiver_restart(void) {\n"
+payload += "unsigned detections = 0, continued = 0;\nhost_receiver_restart_body(&detections, &continued);\n"
+payload += "return detections + 256 * continued;\n}\n"
 
 # Keep the actual TX cases and lifetime counters observable in the focused
 # failure fixture. Only hardware leaves and the enclosing RX switch are omitted.
-handler = function(esb, "event_handler")
-start = handler.index("\n", handler.index("{")) + 1
-switch = handler.index("\tswitch (event->evt_id)")
-end = handler.index("\tcase ESB_EVENT_RX_RECEIVED:")
-tx_failures = constants + "\n"
-tx_failures += "\n".join(re.findall(r"^#define TX_ERROR_THRESHOLD[^\n]*", esb, re.MULTILINE))
-tx_failures += "\n" + handler[start:switch]
+tx_failures = constants + "\n" + define(esb, "TX_ERROR_THRESHOLD")
+tx_failures += "\n#ifndef HOST_PING_TIMEOUT_DEFINED\n" + function(esb, "esb_ping_timeout") + "\n#endif\n"
+for name in ("tx_success_count", "tx_failed_count", "last_log_time"):
+    tx_failures += "\n" + extract_match(handler, rf"^\tstatic uint32_t {name}\b[^;]*;")
 tx_failures += "\nstatic void host_tx_event(struct esb_evt const *event) {\n"
-tx_failures += handler[switch:end] + "\n}\n}\n"
-commands = [constants, block(esb, r"^struct esb_remote_cmd \{", True)]
-commands.extend(re.findall(r"^static (?:bool remote_command_rejected|uint32_t remote_command_generation);", esb, re.MULTILINE))
-commands.extend(re.findall(r"^static uint32_t (?:executing_shutdown_generation|shutdown_feedback_generation, shutdown_feedback_request|shutdown_accepted_event, shutdown_terminal_event);", esb, re.MULTILINE))
+tx_failures += extract_match(events, r"(?s)\A.*?(?=^\tcase ESB_EVENT_RX_RECEIVED:)") + "\n}\n}\n"
+commands = [constants, extract_from_files(esb, r"^struct esb_remote_args \{", True),
+            extract_typedef_from_files(esb, "esb_remote_cmd_fn"),
+            extract_from_files(esb, r"^struct esb_remote_cmd \{", True)]
+commands.extend(declaration(esb, name) for name in (
+    "remote_command_rejected", "remote_command_generation",
+    "shutdown_feedback_generation", "shutdown_accepted_event",
+))
+commands.append(define(esb, "ESB_CLOCK_IDLE_STOP_MS"))
+commands.append(function(esb, "esb_signal_wake"))
+commands.extend(("#if defined(CONFIG_SOC_SERIES_NRF54L)", function(esb, "esb_clock_ready"),
+                 function(esb, "esb_clock_started_locked"), "#endif"))
+commands.append("#if defined(CONFIG_CONNECTION_RELAY)\n" + function(esb, "esb_presence_eligible_locked") + "\n#endif")
 commands.append(wom_state)
+commands.append(function(esb, "esb_remote_command_supported"))
 for name in ("esb_wom_reset", "esb_wom_receive", "esb_wom_process",
-             "esb_wom_prepare_ping", "esb_get_ping_ack_flag", "esb_get_ping_request_data"):
+             "esb_wom_prepare_ping", "esb_get_ping_ack_flag", "esb_get_ping_request_data", "esb_reset_receiver"):
     commands.append(function(esb, name))
-registry = block(esb, r"^static const struct esb_remote_cmd esb_remote_cmds\[\] = \{", True)
-actual_handlers = ("esb_remote_cmd_shutdown", "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off", "esb_remote_cmd_tcal_heated_start", "esb_remote_cmd_set_channel", "esb_remote_cmd_ota_query_info", "esb_remote_cmd_ota_abort")
+registry = declaration(esb, "esb_remote_cmds")
+actual_handlers = ("esb_remote_cmd_shutdown", "esb_remote_cmd_data_collect_refuse_private",
+                   "esb_remote_cmd_data_collect_on", "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off", "esb_remote_cmd_tcal_heated_start", "esb_remote_cmd_set_channel", "esb_remote_cmd_ota_query_info", "esb_remote_cmd_ota_abort", "esb_remote_cmd_ota_suppress")
+actual_handlers += ("esb_remote_cmd_reset_bat", "esb_remote_cmd_tdma_on", "esb_remote_cmd_tdma_off",
+                    "esb_remote_cmd_sens_auto", "esb_remote_cmd_sens_set",
+                    "esb_remote_cmd_test_mode_on", "esb_remote_cmd_test_mode_off")
 for name in actual_handlers:
     commands.append(function(esb, name))
+stub_handler = "static void %s(const struct esb_remote_args *args) { (void)args; }"
 for name in sorted(set(re.findall(r", (esb_remote_cmd_\w+)\}", registry)) - set(actual_handlers)):
-    commands.append(f"static void {name}(void) {{ }}")
+    commands.append(stub_handler % name)
 commands.append(function((SRC / "system/system.c").read_text(), "sys_command_shutdown"))
 commands.insert(0, function((SRC / "system/system.c").read_text(), "sys_command_shutdown_request"))
-commands += [registry, function(esb, "esb_remote_command_execute"), function(esb, "esb_thread")]
+owner = function(esb, "esb_thread")
+commands += [registry, extract_from_files(esb, r"^const char \*esb_remote_cmd_name\([^;{]*\)\s*\{"),
+             function(esb, "esb_remote_command_execute"),
+             function(esb, "esb_ping_timeout"), function(esb, "esb_remote_deadline_locked"),
+             function(esb, "esb_remote_process"), function(esb, "esb_idle_wait_ms"), owner]
 # Exercise the production control-admission tail after PONG validation.
-start = esb.index("\t\t\t\t\tif (pong_flags == ESB_PONG_FLAG_WOM_CONTROL)")
-end = esb.index("\n\t\t\t\t}\n\t\t\t} break;", start)
+control = extract_match(pong[:-1], r"(?s)^\t\tif \(pong_flags == ESB_PONG_FLAG_WOM_CONTROL\).*\Z")
 commands.append("static void receive_control(uint8_t pong_flags) {\n"
-                + "float pong_sens_data[3] = {0}; uint8_t pong_sens_auto_axis = 0; uint16_t pong_sens_auto_revolutions = 0;\n"
-                + esb[start:end] + "\n}")
+                + "const struct esb_payload *payload = &rx_payload;\n"
+                + "int16_t pong_sens_cdeg[3] = {0}; uint8_t pong_sens_auto_axis = 0; uint16_t pong_sens_auto_revolutions = 0;\n"
+                + control + "\n}")
 commands.append("static void receive_stop(void) { receive_control(ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF); }")
-commands.append("static unsigned host_receiver_restart(void) {\n"
-                + "bool receiver_clock_restarted = true; unsigned receiver_restart_detections = 0;\n"
-                + block(esb, r"^\t+if \(receiver_clock_restarted\) \{")
-                + "\nreturn receiver_restart_detections;\n}")
+commands.append(declaration(esb, "g_last_rx_raw_ticks"))
+restart_tick = extract_match(pong, r"^\t\tuint32_t ping_rx_ticks = [^;]+;")
+commands.append("static void host_receiver_restart_body(unsigned *detections, unsigned *continued) {\n"
+                + "bool receiver_clock_restarted = true;\n#define receiver_restart_detections (*detections)\n"
+                + "const struct esb_payload *payload = &rx_payload;\n"
+                + restart_tick + "\n"
+                + restart + "\n*continued = 1;\n#undef receiver_restart_detections\n}\n"
+                + "static unsigned host_receiver_restart(void) {\n"
+                + "unsigned detections = 0, continued = 0;\nhost_receiver_restart_body(&detections, &continued);\n"
+                + "return detections + 256 * continued;\n}")
 collection = []
-for name in ("connection_raw_collection_active", "connection_feedback_maintenance_update", "connection_reset_raw_collection", "connection_set_data_collection", "connection_get_data_collection", "connection_set_data_collection_batch", "connection_get_data_collection_batch", "connection_get_data_collection_batch_rate", "connection_send_raw_metadata"):
-    collection.append(function(connection, name))
+if connection.has(r"^(?:static\s+)?K_MUTEX_DEFINE\s*\(\s*raw_collection_lock\s*\)\s*;"):
+    collection.append(declaration(connection, "raw_collection_lock"))
+for name in ("connection_get_id", "connection_raw_collection_active", "connection_feedback_maintenance_update",
+             "connection_reset_raw_collection", "connection_get_raw_collection_session",
+             "connection_set_data_collection", "connection_get_data_collection",
+             "connection_set_data_collection_batch", "connection_get_data_collection_batch",
+             "connection_get_data_collection_batch_rate", "connection_stop_raw_collection",
+             "connection_send_raw_metadata"):
+    collection.append(connection_function(connection, name))
 # Old API snapshots return void. Adapt only the test observation, not production
 # control flow, so pre-fix comparison fails on behavior rather than compilation.
-returns_status = re.search(r"^int connection_set_data_collection_batch\(", connection, re.MULTILINE)
+returns_status = connection.has(r"^int\s+connection_set_data_collection_batch\s*\([^;{}]*\)\s*\{")
 collection.append("static int batch_request(bool enable, uint16_t rate) { " + ("return connection_set_data_collection_batch(enable, rate);" if returns_status else "connection_set_data_collection_batch(enable, rate); return 0;") + " }")
 
 # Keep the real status bit values and getter: treating the connection-error
 # mask as a bool in a fixture would hide a permanently blocked producer.
 status = (SOURCE / "system/status.c").read_text()
-start = esb.index("\t\t\t\t\tuint8_t rx_id = rx_payload.data[1];")
-end = esb.index("\n\t\t\t\t\tuint32_t ping_rx_ticks", start)
-recovery = constants + "\n" + function(status, "get_status")
+pong_prefix = extract_match(pong, r"(?s)\A.*?(?=^\t\tuint32_t ping_rx_ticks\b)")
+valid_pong = extract_match(pong_prefix, r"(?s)^\t\tuint8_t rx_id = payload->data\[1\];.*\Z")
+recovery = "static unsigned char tdma_profile_get(void) { return 0; }\nstatic unsigned maintenance_pong;\n" + constants + "\n" + function(status, "get_status")
 recovery += "\n" + function(esb, "esb_pong_is_legacy")
-recovery += "\n" + "\n".join(re.findall(r"^#define PING_RECOVERY_THRESHOLD[^\n]*", esb, re.MULTILINE))
-recovery += "\nstatic void receive_valid_pong(void) { do {\n" + esb[start:end] + "\n(void)rx_ctr;\n} while (0); }\n"
+recovery_threshold = define(esb, "PING_RECOVERY_THRESHOLD")
+recovery += "\n" + recovery_threshold
+recovery += "\nstatic void receive_valid_pong(void) {\nconst struct esb_payload *payload = &rx_payload;\n" + valid_pong + "\n(void)rx_ctr;\n}\n"
 
-channels = constants + "\n" + block(esb, r"^static const uint8_t __maybe_unused ESB_ALLOWED_CHANNELS\[\] = \{", True)
+channels = constants + "\n" + declaration(esb, "ESB_ALLOWED_CHANNELS")
 channels += "\n#define ESB_ALLOWED_CHANNELS_COUNT (sizeof(ESB_ALLOWED_CHANNELS))\n"
-channels += esb[esb.index("K_MUTEX_DEFINE(esb_radio_lock);"):esb.index("#define TX_ERROR_THRESHOLD")]
+channels += "\n" + re.search(r"^#define TDMA_SLOT_UNASSIGNED[^\n]*",
+                              (SOURCE / "connection/tdma.h").read_text(), re.MULTILINE)[0] + "\n"
+channels += declaration(esb, "tx_clock_users") + "\n"
+channels += function(esb, "esb_tx_clock_in_use") + "\n"
+channels += function(esb, "esb_clock_ready") + "\n"
+channels += "\n".join(declaration(esb, name) for name in (
+    "esb_radio_lock", "radio_channel", "own_pong_time", "own_pong_seen", "receiver_heard_time",
+    "receiver_heard_seen", "relayed_confirm_seen", "layout_stale", "own_trailer", "own_trailer_valid",
+    "own_pong_length", "layout_confirm_time", "layout_confirm_seen", "control_seen",
+    "control_member_history", "control_acquisition_backoff_ms", "search_step", "pairing_search_active",
+    "radio_user_disabled", "pairing_request", "radio_session_generation", "search_home", "search_index",
+    "channel_search", "channel_wait_normal", "channel_found", "channel_heard", "search_deadline",
+    "search_probe_at", "channel_redirect_pending", "channel_redirect", "channel_confirm_capable",
+    "channel_legacy_peer", "channel_confirmed", "ping_channel_confirm_sent", "pair_provisional",
+    "pair_feedback", "pair_confirm_deadline",
+))
+channels += "\n" + function(esb, "channel_candidate_count")
+channels += "\n" + function(esb, "channel_candidate")
 channels += "\n" + block(header, r"^static inline uint8_t esb_rf_channel_encode\([^;{]*\)\s*\{", False)
 channels += "\n" + block(header, r"^static inline uint8_t esb_rf_channel_decode\([^;{]*\)\s*\{", False)
 channels += "\n" + function(esb, "esb_pong_is_legacy")
 channels += "\n" + wom_state + "\n" + function(esb, "esb_wom_reset")
+channels += "\n" + function(esb, "esb_remote_command_supported")
 channels += "\n" + function(esb, "esb_get_ping_ack_flag")
 channels += "\n" + function(esb, "esb_get_ping_request_data")
-# Reuse actual successful-PING accounting without pulling hardware admission
-# and TDMA into the channel fixture. Both constructs exist in baseline sources.
+channels += "\n#define HOST_PING_TIMEOUT_DEFINED 1\n" + function(esb, "esb_ping_timeout")
+channels += "\nstatic int record_ping_payload(const struct esb_payload *p) { (void)p; assert(irq_depth); return 0; }\n"
+channels += "#define esb_write_payload record_ping_payload\n" + function(esb, "esb_queue_ping")
+channels += "\n#undef esb_write_payload\n"
 channels += "\nstatic void record_ping_admission(uint8_t counter) {\n"
-channels += "bool is_ping = true; int queue_status = 0; unsigned data_length = ESB_PING_LEN;\n"
-channels += "struct { uint8_t data[ESB_PING_LEN]; } tx_payload = {{ESB_PING_TYPE, 0, counter}};\n"
+channels += "struct esb_payload tx_payload = { .length = ESB_PING_LEN, .data = {ESB_PING_TYPE, 0, counter} };\n"
 channels += "tx_payload.data[7] = esb_get_ping_ack_flag();\n"
 channels += "esb_get_ping_request_data(&tx_payload.data[8]);\n"
-channels += block(esb, r"^\tif \(is_ping && queue_status == 0 && data_length == ESB_PING_LEN\) \{")
-channels += "\n" + block(esb, r"^\tif \(tx_payload.data\[0\] == ESB_PING_TYPE && queue_status == 0\) \{")
-channels += "\n}\n"
+channels += "assert(esb_queue_ping(&tx_payload) == 0);\n}\n"
+history = extract_match(pong, r"(?s)^\t\tuint32_t ping_ticks_for_this_ctr = 0;.*?(?=^\t\tuint32_t rtt_us = 0;)")
+channels += ("\nstatic bool host_ping_history(uint8_t rx_ctr) {\n" + history
+             + "\n(void)ping_ticks_for_this_ctr; (void)ping_ticks_kernel_for_this_ctr;"
+             + "\nreturn ping_history_valid;\n}\n")
 channels += "\nstatic void maintenance_timeout(void) { int64_t now_idle = k_uptime_get();\n"
-channels += block(esb, r"^\t\tif \(ping_pending && \(now_idle - ping_send_time\) > \(get_ping_interval_ms\(\) - 100\)\) \{")
-channels += "\n}\n"
-channels += "\n" + function(esb, "esb_deinitialize")
+channels += "\tesb_ping_timeout(now_idle);\n}\n"
+channels += "\n" + "\n".join(function(esb, name) for name in (
+    "esb_presence_reset", "esb_reset_receiver", "esb_stage_from_trailer", "esb_deinitialize"))
 channels += "\n" + function(esb, "esb_channel_search_poll")
-start = esb.index("\t\t\t\tif (rx_payload.data[0] == ESB_PONG_TYPE)")
-end = esb.index("\n\t\t\t\t\tuint32_t ping_rx_ticks", start)
-channels += "\n#define PING_RECOVERY_THRESHOLD 1\nstatic bool pong_admitted;\nstatic void receive_pong_prefix(void) { do {\n" + esb[start:end] + "\n(void)rx_ctr;\npong_admitted = true;\n}\n} while (0); }\n"
-channels += "\nstatic bool accept_pong(void) { pong_admitted = false; if (rx_payload.length == ESB_PONG_LEN) receive_pong_prefix(); return pong_admitted; }\n"
-start = esb.index("\t\t\t\t\t/* NORMAL retains the legacy slot/total layout.")
-end = esb.index("\n\n\t\t\t\t\tif (pong_flags == ESB_PONG_FLAG_WOM_CONTROL)", start)
-channels += "\nstatic void receive_schedule(uint8_t pong_flags) {\n" + esb[start:end] + "\n}\n"
+channels += "\n" + recovery_threshold + "\nstatic bool pong_admitted;\nstatic void receive_pong_prefix(void) {\nconst struct esb_payload *payload = &rx_payload;\n" + pong_prefix + "\n(void)rx_ctr;\npong_admitted = true;\n}\n}\n"
+channels += """
+static bool accept_pong(void) {
+    pong_admitted = false;
+    if (rx_payload.length == ESB_PONG_LEN || relay_pong_is_extended(rx_payload.length))
+        receive_pong_prefix();
+    return pong_admitted;
+}
+"""
+schedule = block(pong, r"^\t\tif \(pong_flags == ESB_PONG_FLAG_NORMAL\) \{")
+channels += "\nstatic void receive_schedule(uint8_t pong_flags) {\nconst struct esb_payload *payload = &rx_payload;\n" + schedule + "\n}\n"
 channels += "\n" + function(esb, "esb_send_pair_step")
-channels += "\n" + function(esb, "esb_pair")
+channels += "\n" + "\n".join(function(esb, name) for name in (
+    "esb_reset_pair", "esb_set_pair", "esb_timeout_locked", "esb_pair", "esb_clear_pair", "esb_user_pair",
+    "esb_reinitialize", "esb_user_set_enabled", "esb_ready"))
+pair_poll = block(owner, r"^\t\tif \(esb_conn_state == ESB_ST_SUSPENDED\) \{")
+pair_poll += "\n" + block(owner, r"^\t\tif \(!radio_user_disabled && esb_conn_state == ESB_ST_PAIRING\s+&& [^{]+\{")
+loss_poll = block(owner, r"^\t\tif \(ping_failures >= TX_ERROR_THRESHOLD && !test_mode_get\(\)\) \{")
+channels += "\n#if CONFIG_CONNECTION_OVER_HID\n"
+channels += "static int64_t esb_remote_deadline_locked(void) { return INT64_MAX; }\n"
+channels += function(esb, "esb_idle_wait_ms") + "\n"
+channels += "static void restore_pair(void) {\n" + boot_section(owner) + "\n}\n"
+channels += "static void poll_pair(int64_t start_time) {\nint64_t pair_retry_at = 0;\n" + pair_poll + "\n}\n"
+channels += "static void poll_loss(void) {\n" + loss_poll + "\n}\n#endif\n"
 channels += "\n" + function(esb, "esb_led_connection_facts")
-start = esb.index("\t\tif (!paired_addr[0]) // zero, not paired")
-end = esb.index("\n\t\t} else {\n\t\t\tswitch (rx_payload.length)", start)
-channels += "\nstatic void receive_pair(void) { do {\n" + esb[start:end] + "\n}\n} while (0); }\n"
+channels += "\nstatic void host_receiver_restart_body(unsigned *detections, unsigned *continued) {\n"
+channels += "bool receiver_clock_restarted = true;\n#define receiver_restart_detections (*detections)\n"
+channels += "uint32_t g_last_rx_raw_ticks = 123456, ping_rx_ticks = 1234;\n"
+channels += restart + "\n*continued = 1;\n#undef receiver_restart_detections\n}\n"
+channels += "static unsigned host_receiver_restart(void) {\n"
+channels += "unsigned detections = 0, continued = 0;\nhost_receiver_restart_body(&detections, &continued);\n"
+channels += "return detections + 256 * continued;\n}\n"
+rx_case = block(events, r"^\tcase ESB_EVENT_RX_RECEIVED:\s*\{")
+pair = block(rx_case, r"^\t\tif \(!paired_addr\[0\]\)\s*\{")
+channels += "\nstatic void receive_pair(void) { do {\n" + pair + "\n} while (0); }\n"
+rx_lengths = block(rx_case, r"^\t\t\tswitch \(rx_payload\.length\)\s*\{")
+ingress = extract_match(rx_lengths[:-1], r"(?s)(?<=\n\t\t\tdefault:).*\Z")
+auxiliary = "static void receive_auxiliary(void) {\n" + ingress + "\n}"
 
 with tempfile.TemporaryDirectory(prefix="tracker-radio-sessions-") as directory:
     temporary = Path(directory)
     (temporary / "connection").mkdir()
     (temporary / "connection/connection.h").write_text((SOURCE / "connection/connection.h").read_text())
-    for name, parts in (("payload", payload), ("tx_failures", tx_failures), ("commands", "\n\n".join(commands)), ("collection", "\n\n".join(collection)), ("recovery", recovery), ("channels", channels), ("lifecycle", function(connection, "connection_thread"))):
+    (temporary / "snapshot_types.inc").write_text(snapshot_types)
+    ota_suppression = suppression(connection)
+    lifecycle = "\n".join((
+        connection_function(connection, "connection_pose_paced"),
+        telemetry(connection),
+        ota_suppression,
+        connection_function(connection, "ping_build"),
+        connection_function(connection, "connection_service_ping"),
+        connection_function(connection, "connection_raw_check_timeout"),
+        connection_function(connection, "connection_thread"),
+    ))
+    (temporary / "suppression.inc").write_text(ota_suppression)
+    ota_queue = constants + "\n" + define(esb, "OTA_RX_QUEUE_SIZE")
+    for name in ("ota_rx_queue", "ota_rx_head", "ota_rx_tail"):
+        ota_queue += "\n" + declaration(esb, name)
+    ota_queue += "\n" + auxiliary
+    ota_queue += "\n" + function(esb, "esb_process_ota_rx_queue")
+    (temporary / "ota_queue.inc").write_text(ota_queue)
+    for name, parts in (("payload", payload), ("tx_failures", tx_failures), ("commands", "\n\n".join(commands)), ("collection", "\n\n".join(collection)), ("recovery", recovery), ("channels", channels), ("lifecycle", lifecycle)):
         (temporary / f"{name}.inc").write_text(parts)
     # Keep hardware leaves in the established fixture; exercise the new private
     # packet through the same extracted production ESB dispatch.
@@ -201,18 +328,75 @@ int main(void) {
     return 0;
 }
 ''')
-    for name in ("payload", "tx_failures", "commands", "collection", "recovery", "channels", "lifecycle"):
+    for name in ("payload", "tx_failures", "commands", "collection", "recovery", "channels", "pairing", "lifecycle"):
         if os.environ.get("RADIO_CASE") not in (None, name):
             continue
         binary = temporary / name
+        fixture = "channels" if name == "pairing" else name
         command = shlex.split(os.environ.get("CC", "cc")) + [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-g", "-O1",
+            "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
             "-I", str(temporary), "-I", str(SRC), "-I", str(HERE / "../raw_collection"),
-            str(event_payload if name == "payload" else HERE / f"test_{name}.c"), "-lm", "-o", str(binary),
+            str(event_payload if name == "payload" else HERE / f"test_{fixture}.c"), "-lm", "-o", str(binary),
         ]
+        if fixture == "channels":
+            command.append("-Wno-unused-variable")  # Partial production state extraction.
+        if name == "pairing":
+            command.append("-DCONFIG_CONNECTION_OVER_HID=1")
         subprocess.run(command, check=True)
-        subprocess.run([str(binary)], check=True)
+        subprocess.run([str(binary)] + (["--pairing"] if name == "pairing" else []), check=True)
         if name == "commands":
             subprocess.run(command + ["-DCONFIG_SENSOR_TCAL_HEATED=1"], check=True)
             subprocess.run([str(binary)], check=True)
+            subprocess.run(command + ["-DCONFIG_CONNECTION_OVER_HID=1"], check=True)
+            subprocess.run([str(binary)], check=True)
+    if os.environ.get("RADIO_CASE") in (None, "ota_sync"):
+        for name in ("ota_suppression", "ota_queue"):
+            binary = temporary / name
+            command = shlex.split(os.environ.get("CC", "cc")) + [
+                "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1", "-pthread",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                "-I", str(temporary), "-I", str(HERE / "../concurrency"),
+                str(HERE / f"test_{name}.c"), "-o", str(binary),
+            ]
+            subprocess.run(command, check=True)
+            subprocess.run([str(binary)], check=True)
+    if os.environ.get("RADIO_CASE") in (None, "capabilities"):
+        actual = set(actual_handlers) | {
+            "esb_remote_cmd_data_collect_on", "esb_remote_cmd_data_collect_off",
+            "esb_remote_cmd_mag_clear", "esb_remote_cmd_mag_cal", "esb_remote_cmd_mag_on",
+            "esb_remote_cmd_mag_off", "esb_remote_cmd_mag_auto_on", "esb_remote_cmd_mag_auto_off",
+            "esb_remote_cmd_ping",
+        }
+        matrix_parts = list(commands)
+        for name in sorted(actual - set(actual_handlers)):
+            stub = stub_handler % name
+            guard = "CONFIG_SENSOR_USE_MAGNETOMETER" if "_mag_" in name else "CONFIG_CONNECTION_RAW_COLLECTION"
+            body = function(esb, name)
+            if name != "esb_remote_cmd_ping":
+                body = f"#if {guard}\n{body}\n#endif"
+            matrix_parts[matrix_parts.index(stub)] = body
+        # The raw handlers already present in commands need the same outer
+        # compilation boundary as their source translation unit.
+        for name in ("esb_remote_cmd_data_collect_refuse_private", "esb_remote_cmd_data_collect_on",
+                     "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off"):
+            body = function(esb, name)
+            matrix_parts[matrix_parts.index(body)] = f"#if CONFIG_CONNECTION_RAW_COLLECTION\n{body}\n#endif"
+        matrix_parts.append(auxiliary)
+        (temporary / "commands.inc").write_text("\n\n".join(matrix_parts))
+        for raw_enabled in (0, 1):
+            for mag_enabled in (0, 1):
+                binary = temporary / f"capabilities-{raw_enabled}-{mag_enabled}"
+                command = shlex.split(os.environ.get("CC", "cc")) + [
+                    "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-Wno-unused-function", "-Wno-unused-variable", "-g", "-O1",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-pie", "-no-pie",
+                    f"-DCONFIG_CONNECTION_RAW_COLLECTION={raw_enabled}",
+                    f"-DCONFIG_SENSOR_USE_MAGNETOMETER={mag_enabled}", "-DHOST_CAPABILITY_MATRIX=1",
+                    "-DDFU_EXISTS=0",
+                    "-I", str(temporary), "-I", str(SRC), "-I", str(HERE / "../raw_collection"),
+                    str(HERE / "test_capabilities.c"), "-lm", "-o", str(binary),
+                ]
+                subprocess.run(command, check=True)
+                subprocess.run([str(binary)], check=True)

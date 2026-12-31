@@ -30,12 +30,14 @@
 void vqf_update_sensor_ids(int imu);
 
 void vqf_init(float g_time, float a_time, float m_time);
-void vqf_load(const void *data);
+void vqf_load(const void *data, float g_time, float a_time, float m_time);
 void vqf_save(void *data);
 
 void vqf_update_gyro(float *g, float time);
 void vqf_update_accel(float *a, float time);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 void vqf_update_mag(float *m, float time);
+#endif
 void vqf_update(float *g, float *a, float *m, float time);
 
 void vqf_get_gyro_bias(float *g_off);
@@ -43,21 +45,19 @@ void vqf_set_gyro_bias(float *g_off);
 /* New gyro input = old input + delta_dps, in input-IMU axes. */
 void vqf_rebase_gyro_bias(const float delta_dps[3]);
 
-void vqf_update_gyro_sanity(float *g, float *m);
-int vqf_get_gyro_sanity(void);
-
 void vqf_get_lin_a(float *lin_a);
 void vqf_get_quat(float *q);
 
+/* Native VQF rest qualification, also used by queued observations. */
 bool vqf_get_rest_detected(void);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 bool vqf_get_mag_dist_detected(void);
 void vqf_set_mag_hold(bool hold);
 bool vqf_get_rest_heading_disturbed(void);
 bool vqf_get_mag_hold(void);
 float vqf_get_mag_ref_norm(void);
 void vqf_get_mag_ref(float *norm, float *dip);
-float vqf_get_delta(void);
-void vqf_set_delta(float delta);
+#endif
 
 // Debug information structure
 //
@@ -68,7 +68,6 @@ void vqf_set_delta(float delta);
 // - mag_*_t: seconds
 // - mag_*_norm: same unit as magnetometer input (depends on driver calibration)
 typedef struct {
-    bool rest_detected;
     float rest_deviations[2];  // [gyr, acc]
     float bias[3];             // °/s
     float bias_sigma;          // °/s
@@ -102,18 +101,15 @@ typedef struct {
     // Filter gains (useful to understand how strong mag correction is)
     float mag_k;               // dimensionless (kMag)
     float mag_k_init;          // dimensionless (kMagInit)
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-    // Adaptive tauAcc state
-    float tau_acc;             // current tauAcc value (seconds)
-    float acc_deviation;       // normalized acceleration norm deviation [0, 1]
-    float angular_speed;       // normalized bias-corrected angular speed [0, 1]
-#endif
     // Rest detection diagnostics (cumulative since boot/init)
     uint32_t rest_enter_count;     // number of transitions to rest
     uint32_t rest_exit_count;      // number of transitions from rest
     float rest_total_s;            // cumulative time in rest state (seconds)
     float rest_last_duration_s;    // duration of the most recent rest period (seconds)
     float uptime_s;                // total uptime since init (seconds)
+
+    // Kalman filter state (P diagonal, internal units: (0.01rad/s)^2)
+    float biasP[3];                // P[0,0], P[1,1], P[2,2]
 
     // Recent rest events log (circular, most recent last)
     #define VQF_REST_EVENT_LOG_SIZE 5
@@ -122,9 +118,7 @@ typedef struct {
         bool entered;   // true = entered rest, false = left rest
     } rest_events[VQF_REST_EVENT_LOG_SIZE];
     uint8_t rest_event_count;      // total events recorded (wraps at log size)
-
-    // Kalman filter state (P diagonal, internal units: (0.01rad/s)^2)
-    float biasP[3];                // P[0,0], P[1,1], P[2,2]
+    bool rest_detected;
 } vqf_debug_info_t;
 
 void vqf_get_debug_info(vqf_debug_info_t *info);

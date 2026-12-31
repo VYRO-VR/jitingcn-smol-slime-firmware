@@ -4,6 +4,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum sensor_rest_state {
+	SENSOR_REST_INACTIVE = 0,
+	SENSOR_REST_HELD,
+	SENSOR_REST_OBSERVED,
+};
+
 struct sensor_activity_score {
 	int32_t value_ms;
 	/* last_update_ms < 0 means "not started" */
@@ -48,6 +54,16 @@ bool sensor_motion_is_quiet(
 bool sensor_motion_is_active(
 	float lin_accel_ms2,
 	float quat_delta_rad,
+	const struct sensor_rest_evidence *evidence);
+bool sensor_motion_is_quiet_tan2(
+	float lin_accel_ms2,
+	float quat_vec2,
+	float quat_w2,
+	const struct sensor_rest_evidence *evidence);
+bool sensor_motion_is_active_tan2(
+	float lin_accel_ms2,
+	float quat_vec2,
+	float quat_w2,
 	const struct sensor_rest_evidence *evidence);
 bool sensor_activity_score_update(
 	struct sensor_activity_score *state,

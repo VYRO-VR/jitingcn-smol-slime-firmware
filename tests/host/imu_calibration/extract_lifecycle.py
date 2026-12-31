@@ -4,7 +4,8 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness/python'))
-from c_extract import extract_block
+from c_extract import extract_block, sensor_function, sensor_sources, system_sources
+from system_extract import button_control, system_function
 
 root = Path(__file__).resolve().parents[3]
 
@@ -16,18 +17,14 @@ def function(path, name):
 
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
+system = system_sources(root)
 (out / "clear_resume.inc").write_text(
-    function("src/system/system.c", "sys_clear")
-    + function("src/sensor/sensor.c", "main_imu_resume")
+    system_function(system, "sys_clear") + "\n"
+    + sensor_function(sensor_sources(root), "main_imu_resume") + "\n"
 )
 (out / "button.inc").write_text(
-    function("src/system/system.c", "button_release_consume")
-    + function("src/system/system.c", "button_press_cancel")
-    + function("src/system/system.c", "button_status_clear_if_idle")
-    + function("src/system/system.c", "sys_manual_exit_request")
-    + function("src/system/system.c", "sys_button_shutdown")
-    + function("src/system/system.c", "sys_user_shutdown")
-    + function("src/system/system.c", "button_thread")
+    button_control(system, include_isr=False)
+    + system_function(system, "sys_user_shutdown") + "\n"
 )
 (out / "imu_worker.inc").write_text(
     function("src/sensor/calibration/cal_imu.c", "imu_step")

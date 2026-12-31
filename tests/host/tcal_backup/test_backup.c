@@ -19,9 +19,8 @@ static void seed(unsigned count, bool enabled) {
     retained->tcal_enabled = enabled;
     retained->gyroTemp = 25.123456f;
     retained->gyroBias[0] = 17.5f;
-    retained->accelBias[2] = -8.5f;
-    retained->magBias[3][1] = 1.25f;
-    retained->gyroSensScale = 1.01f;
+    retained->magBAinv[3][1] = 1.25f;
+    retained->gyroSensScale[0] = 1.01f;
     retained->fusion_id = 42;
     for (unsigned j = 0; j < count; j++) {
         unsigned i = count == TCAL_BUFFER_SIZE ? j : j * (TCAL_BUFFER_SIZE - 1) / (count > 1 ? count - 1 : 1);
@@ -73,9 +72,8 @@ static void compare_model(const struct retained_fixture *expected) {
 }
 static void unrelated(const struct retained_fixture *before) {
     assert(!memcmp(before->gyroBias, retained->gyroBias, sizeof(before->gyroBias)));
-    assert(!memcmp(before->accelBias, retained->accelBias, sizeof(before->accelBias)));
-    assert(!memcmp(before->magBias, retained->magBias, sizeof(before->magBias)));
-    assert(before->gyroSensScale == retained->gyroSensScale);
+    assert(!memcmp(before->magBAinv, retained->magBAinv, sizeof(before->magBAinv)));
+    assert(!memcmp(before->gyroSensScale, retained->gyroSensScale, sizeof(before->gyroSensScale)));
 }
 static void cold_restore(void) {
     memset(retained, 0, sizeof(*retained));
@@ -98,7 +96,7 @@ static void roundtrip(unsigned count, bool destination_enabled) {
     struct retained_fixture expected = *retained;
     expected.tcal_enabled = destination_enabled;
     float before_bias[3] = {0};
-    if (count >= 4) { finish_model(); assert(sensor_tcal_lut_lookup(25, before_bias) == 0); }
+    if (count >= 4) { finish_model(); assert(sensor_tcal_curve_lookup(25, before_bias) == 0); }
     export_model();
     seed(1, destination_enabled);
     struct retained_fixture unrelated_before = *retained;
@@ -106,7 +104,7 @@ static void roundtrip(unsigned count, bool destination_enabled) {
     unsigned writes = persist_calls;
     replay(saved, true);
     assert(strstr(output, "saved successfully") && outcome_result == 0 && outcome_applied);
-    assert(persist_calls == writes + 4);
+    assert(persist_calls == writes + 3 && !flash_data.tempCalState.valid);
     if (destination_enabled && count >= 4) {
         assert(reference_generation > old_reference && retained->fusion_id == 0);
     } else {
@@ -116,12 +114,16 @@ static void roundtrip(unsigned count, bool destination_enabled) {
     assert(sensor_tcal_model_generation() > generation && !retained->bootCalState.doffset_valid);
     float other[3];
     if (count >= 4) {
-        finish_model(); assert(sensor_tcal_lut_lookup(25, other) == 0);
+        finish_model(); assert(sensor_tcal_curve_lookup(25, other) == 0);
         for (unsigned a = 0; a < 3; a++) assert(fabsf(other[a] - before_bias[a]) < 1e-6f);
     }
     cold_restore(); compare_model(&expected); unrelated(&unrelated_before);
     if (count >= 4) {
-        finish_model(); assert(sensor_tcal_lut_lookup(25, other) == 0);
+        assert(sensor_tcal_lut_get_computed_count() == 0);
+        assert(sensor_tcal_curve_lookup(25, other) == 0);
+        assert(sensor_tcal_lut_get_computed_count() == 2);
+        for (unsigned a = 0; a < 3; a++) assert(fabsf(other[a] - before_bias[a]) < 1e-6f);
+        finish_model(); assert(sensor_tcal_curve_lookup(25, other) == 0);
         for (unsigned a = 0; a < 3; a++) assert(fabsf(other[a] - before_bias[a]) < 1e-6f);
     }
     printf("UART full-burst roundtrip count=%u destination-enabled=%u exact float32/cold restore/MLS OK\n", count, destination_enabled);
@@ -204,9 +206,18 @@ static void busy_and_storage(void) {
 #endif
     allocation_fail=true;command("tcal export");replay(saved,true);unchanged(&before,writes);allocation_fail=false;
     assert(!live_allocations);
-    const int ids[]={MAIN_GYRO_TEMP_ID,MAIN_GYRO_TCAL_POINTS_ID,MAIN_GYRO_TCAL_COEFFS_ID,MAIN_GYRO_TCAL_STATE_ID};
+    const int ids[]={MAIN_GYRO_TEMP_ID,MAIN_GYRO_TCAL_POINTS_ID,MAIN_GYRO_TCAL_STATE_ID};
     for(unsigned i=0;i<ARRAY_SIZE(ids);i++) {
-        seed(1,false);tcal_compensation_storage_error=-ENOSPC;fail_id=ids[i];replay(saved,true);
+        seed(1,false);tcal_compensation_storage_error=-ENOSPC;fail_id=ids[i];
+        flash_data.tempCalState.valid = true;
+        flash_data.tempCalState.degree = 3;
+        struct retained_fixture old_flash = flash_data;
+        replay(saved,true);
+        if (fail_id == MAIN_GYRO_TCAL_STATE_ID) {
+            assert(!memcmp(&flash_data, &old_flash, sizeof(flash_data)));
+        } else {
+            assert(!flash_data.tempCalState.valid && flash_data.tempCalState.degree == 0);
+        }
         assert(strstr(output,"SAVE FAILED") && !strstr(output,"saved successfully"));
         assert(outcome_result==-EIO && outcome_applied && !live_allocations && !retained->tcal_enabled);
         assert(tcal_compensation_storage_error==-ENOSPC);
@@ -215,6 +226,28 @@ static void busy_and_storage(void) {
         cold_restore();assert(retained->tempCalState.count==4 && !retained->tcal_enabled);
     }
 }
+static void command_boundaries(void) {
+    seed(1,false);
+    struct retained_fixture before=*retained;
+    unsigned writes=persist_calls, alloc=allocations, rejected=console_rejected;
+    uint32_t generation=sensor_tcal_backup_input_generation();
+    command("tcal import extra");
+    command("tcal export a b c d e");
+    unchanged(&before,writes);
+    assert(allocations==alloc && !sensor_tcal_backup_active() && console_rejected==rejected);
+    assert(sensor_tcal_backup_input_generation()==generation);
+    command("tcal import a b c d e f");
+    unchanged(&before,writes);
+    assert(allocations==alloc && console_rejected==rejected+1);
+    assert(sensor_tcal_backup_input_generation()==generation+1);
+    command("tcal import");
+    assert(sensor_tcal_backup_active() && allocations==alloc+1);
+    sensor_tcal_backup_input_lost();
+    sensor_tcal_backup_process();
+    unchanged(&before,writes);
+    assert(!sensor_tcal_backup_active() && !live_allocations);
+}
+
 static void transport_loss(void) {
     seed(4,true);export_model();
     for(unsigned mode=0;mode<5;mode++) {
@@ -272,12 +305,12 @@ int main(int argc,char **argv) {
         seed(0,false);memset(&flash_data,0,sizeof(flash_data));replay(saved,true);assert(strstr(output,"saved successfully"));
         struct retained_fixture expected=*retained;cold_restore();compare_model(&expected);
         clear_output();command("tcal export");assert(!strcmp(saved,output));fputs(output,stdout);
-        if(retained->tempCalState.count>=4) {float bias[3];finish_model();assert(sensor_tcal_lut_lookup(25,bias)==0);fprintf(stderr,"cold restored real MLS bias: %.9g %.9g %.9g\n",(double)bias[0],(double)bias[1],(double)bias[2]);}
+        if(retained->tempCalState.count>=4) {float bias[3];finish_model();assert(sensor_tcal_curve_lookup(25,bias)==0);fprintf(stderr,"cold restored real MLS bias: %.9g %.9g %.9g\n",(double)bias[0],(double)bias[1],(double)bias[2]);}
         fprintf(stderr,"external-file full-burst UART import/save/cold restore exact; points=%u enabled=%u\n",retained->tempCalState.count,retained->tcal_enabled);return 0;
     }
     assert(argc==1);
     for(unsigned n=0;n<=4;n++)for(unsigned enabled=0;enabled<2;enabled++)roundtrip(n,enabled);
     roundtrip(TCAL_BUFFER_SIZE,true);roundtrip(TCAL_BUFFER_SIZE,false);
-    invalid_cases();busy_and_storage();transport_loss();assert(allocations==frees);
+    invalid_cases();busy_and_storage();command_boundaries();transport_loss();assert(allocations==frees);
     puts("T-Cal compact backup production tests OK");return 0;
 }

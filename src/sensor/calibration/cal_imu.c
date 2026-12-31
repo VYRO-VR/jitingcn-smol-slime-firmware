@@ -23,6 +23,7 @@
 #include "globals.h"
 #include "sensor/sensor.h"
 #include "system/system.h"
+#include "system/watchdog.h"
 #include "util.h"
 #include "connection/tracker_events.h"
 
@@ -30,11 +31,7 @@
 #include <errno.h>
 #include <string.h>
 
-#include "sensor/sensors_enum.h"
 #include "sensor/magneto/magneto1_4.h"
-#if IS_ENABLED(CONFIG_SENSOR_DRV_BMI270)
-#include "sensor/imu/BMI270.h"
-#endif
 
 #include "bias_collect.h"
 #include "cal_imu.h"
@@ -83,8 +80,8 @@ void sensor_calibrate_imu(void)
 	const struct led_token feedback = sensor_calibration_current_feedback();
 	const uint32_t generation = sensor_calibration_current_generation();
 	int prior_error = 0;
-	float a_bias[3] = {0}, g_bias[3] = {0};
-	LOG_INF("Calibrating main accelerometer and gyroscope zero rate offset");
+	float g_bias[3] = {0};
+	LOG_INF("Calibrating main gyroscope zero rate offset");
 	LOG_INF("Rest the device on a stable surface");
 
 	sensor_calibration_stage(feedback, LED_WAIT_STILL);
@@ -103,54 +100,12 @@ void sensor_calibrate_imu(void)
 	float temp_range = NAN;
 #endif
 
-#if IS_ENABLED(CONFIG_SENSOR_DRV_BMI270)
-	if (sensor_calibration_get_imu_id() == IMU_BMI270) // bmi270 specific
-	{
-		imu_step(operation_id, feedback, CAL_PHASE_SENSOR_RETRIM);
-		uint8_t *sensor_data = sensor_calibration_get_sensor_data();
-		LOG_INF("Suspending sensor thread");
-		int suspend_err = main_imu_suspend();
-		if (suspend_err) {
-			LOG_ERR("Cannot safely suspend for IMU retrim: %d", suspend_err);
-			imu_failed(operation_id, feedback, CAL_PHASE_SENSOR_RETRIM, CAL_REASON_SENSOR_UNAVAILABLE);
-			return;
-		}
-		LOG_INF("Running BMI270 component retrimming");
-		int err = bmi_crt(sensor_data); // will automatically reinitialize // TODO: this blocks sensor!
-		LOG_INF("Resuming sensor thread");
-		main_imu_resume();
-		if (err) {
-			LOG_WRN("IMU specific calibration was not completed properly");
-			imu_failed(operation_id, feedback, CAL_PHASE_SENSOR_RETRIM, CAL_REASON_SENSOR_UNAVAILABLE);
-			return; // Calibration failed
-		}
-		LOG_INF("Finished IMU specific calibration");
-		sys_warm_transaction_begin();
-		if (!sensor_calibration_generation_valid(generation)) {
-			sys_warm_transaction_end(false);
-			imu_cancelled(operation_id, feedback);
-			return;
-		}
-		int storage_err = sys_write(MAIN_SENSOR_DATA_ID, &retained->sensor_data, sensor_data, sizeof(retained->sensor_data));
-		if (storage_err < 0) {
-			prior_error = storage_err;
-			cal_event_step(operation_id, CAL_PHASE_STORAGE, CAL_REASON_STORAGE_ERROR);
-			if (operation_id) {
-				tracker_events_notify();
-			}
-		}
-		sys_warm_transaction_end(false);
-		sensor_request_fusion_reset(false); // apply reset on the sensor's next frame
-		k_msleep(500);              // Delay before beginning acquisition
-	}
-#endif
-
 	LOG_INF("Reading data");
 	imu_step(operation_id, feedback, CAL_PHASE_COLLECT);
 #if CONFIG_SENSOR_USE_TCAL
-	int err = sensor_offsetBias(a_bias, g_bias, &avg_temp, &temp_range);
+	int err = sensor_offsetBias(g_bias, &avg_temp, &temp_range);
 #else
-	int err = sensor_offsetBias(a_bias, g_bias, NULL, NULL);
+	int err = sensor_offsetBias(g_bias, NULL, NULL);
 #endif
 	if (err) // This takes about 3s
 	{
@@ -192,7 +147,7 @@ void sensor_calibrate_imu(void)
 		sensor_calibration_result(feedback, LED_STAGE_ACK);
 	}
 	imu_step(operation_id, feedback, CAL_PHASE_APPLY_PENDING);
-	int commit_err = sensor_calibration_commit_bias(a_bias, g_bias, persist_gyro, operation_id, feedback, prior_error,
+	int commit_err = sensor_calibration_commit_bias(g_bias, persist_gyro, operation_id, feedback, prior_error,
 		generation);
 	if (commit_err) {
 #if CONFIG_SENSOR_USE_TCAL
@@ -208,7 +163,7 @@ void sensor_calibrate_imu(void)
 	}
 
 #if CONFIG_SENSOR_USE_TCAL
-	if (sensor_tcal_get_auto_calibration() && !isnan(avg_temp)) {
+	if (!persist_gyro) {
 		// Auto temperature calibration enabled: save to tcal data points only, don't change gyro bias
 		int temp_err = sys_write(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, &avg_temp, sizeof(avg_temp));
 		if (temp_err < 0) {
@@ -216,17 +171,8 @@ void sensor_calibrate_imu(void)
 		}
 		LOG_INF("T-Cal auto-calibration enabled: saving to tcal data only, not updating gyro bias");
 
-		// Update temperature direction tracking for hysteresis-aware blending
-		if (!isnan(tcal_direction_ref_temp)) {
-			float delta = avg_temp - tcal_direction_ref_temp;
-			if (delta > 0.2f) {
-				tcal_current_direction = TCAL_DIR_RISING;
-			} else if (delta < -0.2f) {
-				tcal_current_direction = TCAL_DIR_FALLING;
-			}
-			// If delta is within ±0.2°C, keep previous direction (noise filter)
-		}
-		tcal_direction_ref_temp = avg_temp;
+		sensor_tcal_lock();
+		sensor_tcal_track_direction(avg_temp);
 
 		// Check if T-Cal coverage is good - if so, skip saving a redundant point
 		tcal_quality_t quality;
@@ -299,46 +245,11 @@ void sensor_calibrate_imu(void)
 			);
 			int idx = TEMP_TO_IDX(avg_temp);
 			if (idx >= 0 && idx < TCAL_BUFFER_SIZE) {
-				sensor_tcal_lock();
-
-				// Hysteresis-aware blending: prefer rising-phase data.
-				// Use tcal_current_direction directly — do not infer from temp comparison.
-				if (retained->tempCalPoints[idx].temp != 0.0f) {
-					float ema_alpha;
-					switch (tcal_current_direction) {
-					case TCAL_DIR_RISING:
-						ema_alpha = TCAL_HYSTERESIS_EMA_RISING;
-						break;
-					case TCAL_DIR_FALLING:
-						ema_alpha = TCAL_HYSTERESIS_EMA_FALLING;
-						break;
-					default:
-						ema_alpha = TCAL_HYSTERESIS_EMA_UNKNOWN;
-						break;
-					}
-					LOG_INF(
-						"T-Cal: Blending with existing point (dir: %s, alpha: %.2f)",
-						tcal_current_direction == TCAL_DIR_RISING    ? "rising"
-						: tcal_current_direction == TCAL_DIR_FALLING ? "falling"
-																	 : "unknown",
-						(double)ema_alpha
-					);
-					for (int axis = 0; axis < 3; axis++) {
-						g_bias[axis]
-							= ema_alpha * g_bias[axis] + (1.0f - ema_alpha) * retained->tempCalPoints[idx].bias[axis];
-					}
-					LOG_INF(
-						"T-Cal: Blended bias: %.5f %.5f %.5f",
-						(double)g_bias[0],
-						(double)g_bias[1],
-						(double)g_bias[2]
-					);
-				} else {
-					retained->tempCalState.count++; // New slot
-				}
-				retained->tempCalPoints[idx].temp = avg_temp;
-				memcpy(retained->tempCalPoints[idx].bias, g_bias, sizeof(g_bias));
-				retained->tempCalState.valid = false; // Invalidate old curve
+				struct TempCalPoint *point = &retained->tempCalPoints[idx];
+				sensor_tcal_blend_point(point, g_bias, g_bias);
+				retained->tempCalState.count += point->temp == 0.0f;
+				point->temp = avg_temp;
+				memcpy(point->bias, g_bias, sizeof(point->bias));
 				sensor_tcal_refresh_model();
 				sensor_tcal_mark_measured_bias();
 				sensor_tcal_unlock();
@@ -350,11 +261,14 @@ void sensor_calibrate_imu(void)
 				}
 
 			} else {
+				sensor_tcal_unlock();
 				LOG_WRN(
 					"T-Cal: Temperature %.2fC is outside the configured calibration range. Point not saved.",
 					(double)avg_temp
 				);
 			}
+		} else {
+			sensor_tcal_unlock();
 		}
 	}
 #endif
@@ -367,6 +281,231 @@ void sensor_calibrate_imu(void)
 }
 
 #if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
+// Collect 18 distinct orientations; no fixed face/edge template is enforced.
+#define CALIB_TARGET_SAMPLES 18
+// Orientation difference threshold (cosine value): cos(25 deg) ~= 0.90.
+#define MIN_ORIENTATION_DIFF_COS 0.90f
+// Acceleration threshold for determining stationary state
+#define THRESHOLD_ACC 0.02f
+// Number of samples to collect for each orientation
+#define SAMPLES_PER_ORIENTATION 500
+// Timeout for waiting for new pose (30 seconds in milliseconds)
+#define CALIB_POSE_TIMEOUT_MS 30000
+typedef struct {
+	float x, y, z;
+} Vector3;
+
+static int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count_out)
+{
+	const uint16_t op = sensor_calibration_current_operation();
+	const struct led_token feedback = sensor_calibration_current_feedback();
+	int64_t last_motion_event = -1000;
+	struct accel_rest_state rest_state = {0};
+	struct sensor_accel_observation observation;
+	const float *pose_reference = observation.v;
+	float rate = sensor_get_accel_odr() / CONFIG_SENSOR_ACCEL_OVERSAMPLING;
+	/* Allow three output periods and two polling intervals, up to the existing wait timeout. */
+	uint32_t max_gap_ms = isfinite(rate) && rate > 0.0f
+		? (uint32_t)fminf(1000.0f, fmaxf(100.0f, 40.0f + ceilf(3000.0f / rate)))
+		: 1000U;
+
+	Vector3 captured_dirs[CALIB_TARGET_SAMPLES];
+	int captured_count = 0;
+	int64_t last_new_pose_time = k_uptime_get(); // Track time of last new pose
+
+	// Initialize output parameter
+	if (captured_count_out) {
+		*captured_count_out = 0;
+	}
+
+	magneto_reset();
+
+	LOG_INF("Starting accelerometer calibration (Target: %d orientations)", CALIB_TARGET_SAMPLES);
+	LOG_INF("Please rotate device to random orientations and hold still.");
+
+	// Main loop: until target number of samples collected
+	while (captured_count < CALIB_TARGET_SAMPLES) {
+
+		cal_event_step(op, CAL_PHASE_WAIT_POSE, captured_count + 1);
+		tracker_events_notify();
+		// 1. Wait for device to be stationary
+		sensor_calibration_stage(feedback, LED_WAIT_MOVE);
+		bool pose_timeout = false;
+		while (1) {
+			/* Feed watchdog during user interaction wait */
+			watchdog_feed(WDT_CHANNEL_CALIBRATION);
+
+			/* Check for timeout - no new pose in CALIB_POSE_TIMEOUT_MS */
+			if ((k_uptime_get() - last_new_pose_time) > CALIB_POSE_TIMEOUT_MS) {
+				LOG_WRN("Timeout: No new pose detected for %d seconds", CALIB_POSE_TIMEOUT_MS / 1000);
+				pose_timeout = true;
+				break;
+			}
+
+			if (sensor_wait_accel_observation(&observation, K_MSEC(1000))) {
+				cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_WAIT_POSE, CAL_REASON_SAMPLE_TIMEOUT);
+				tracker_events_notify();
+				return -2; // Timeout, magneto state not handled here
+			}
+
+			bool rest = isAccRest(&observation, k_uptime_get_32(), max_gap_ms, THRESHOLD_ACC, &rest_state);
+
+			if (rest) {
+				// Device is stationary, now check if this pose is new
+				float norm = sqrtf(pose_reference[0] * pose_reference[0] +
+					pose_reference[1] * pose_reference[1] + pose_reference[2] * pose_reference[2]);
+				if (norm < 0.1f) {
+					continue; // Prevent division by zero (unlikely under gravity)
+				}
+
+				// Normalize current vector
+				float curr_dir_x = pose_reference[0] / norm;
+				float curr_dir_y = pose_reference[1] / norm;
+				float curr_dir_z = pose_reference[2] / norm;
+
+				bool is_duplicate = false;
+				// Compare with historical data
+				for (int i = 0; i < captured_count; i++) {
+					// Calculate cosine of angle using dot product
+					float dot = curr_dir_x * captured_dirs[i].x + curr_dir_y * captured_dirs[i].y
+							  + curr_dir_z * captured_dirs[i].z;
+
+					if (dot > MIN_ORIENTATION_DIFF_COS) {
+						is_duplicate = true;
+						break;
+					}
+				}
+
+				if (!is_duplicate) {
+					// This is a new valid pose! Break the wait loop and start capturing data
+					captured_dirs[captured_count].x = curr_dir_x;
+					captured_dirs[captured_count].y = curr_dir_y;
+					captured_dirs[captured_count].z = curr_dir_z;
+					break;
+				}
+				// Repeated orientations are normal attempts, not failures.
+				sensor_calibration_stage(feedback, LED_WAIT_MOVE);
+				k_msleep(100); // Debounce slightly
+			}
+			k_msleep(20);
+		}
+
+		// Check if we timed out waiting for a new pose
+		if (pose_timeout) {
+			if (captured_count_out) {
+				*captured_count_out = captured_count;
+			}
+			// Return -3 for timeout with captured_count available for partial save decision
+			return -3;
+		}
+
+		// Reset timeout counter when a new valid pose is found
+		last_new_pose_time = k_uptime_get();
+
+		/* Only the calibration worker collects poses. Keep upper-triangular
+		 * rollback storage off its stack (ATA is symmetric). */
+		static struct {
+			double ata[55];
+			double norm_sum;
+			double sample_count;
+		} committed;
+		{
+			size_t k = 0;
+			for (int i = 0; i < 10; i++) {
+				for (int j = i; j < 10; j++) {
+					committed.ata[k++] = mag_cal_workspace.ata[i * 10 + j];
+				}
+			}
+		}
+		committed.norm_sum = norm_sum;
+		committed.sample_count = sample_count;
+
+		LOG_INF("Capturing pose %d/%d...", captured_count + 1, CALIB_TARGET_SAMPLES);
+		cal_event_step(op, CAL_PHASE_CAPTURE_POSE, captured_count + 1);
+		tracker_events_notify();
+		sensor_calibration_stage(feedback, LED_COLLECT_STILL);
+		sensor_discard_pending_accel();
+
+		float rawData[3];
+		int sample_idx = 0;
+		while (sample_idx < SAMPLES_PER_ORIENTATION) {
+			if (sensor_wait_accel(rawData, K_MSEC(1000))) {
+				cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_CAPTURE_POSE, CAL_REASON_SAMPLE_TIMEOUT);
+				tracker_events_notify();
+				return -2;
+			}
+
+			if (!v_epsilon(rawData, pose_reference, 0.03f)) {
+				LOG_INF("Motion detected during capture, retrying...");
+				int64_t now = k_uptime_get();
+				if (now - last_motion_event >= 1000) {
+					last_motion_event = now;
+					cal_event_step(op, CAL_PHASE_RETRY, CAL_REASON_MOTION);
+					tracker_events_notify();
+				}
+				sample_idx = -1;
+				break;
+			}
+			magneto_sample(rawData[0], rawData[1], rawData[2], mag_cal_workspace.ata, &norm_sum, &sample_count);
+
+			sample_idx++;
+
+			if (sample_idx % 50 == 0) {
+				printk(".");
+				/* Feed watchdog periodically during sampling */
+				watchdog_feed(WDT_CHANNEL_CALIBRATION);
+			}
+		}
+
+		if (sample_idx == -1) {
+			size_t k = 0;
+			for (int i = 0; i < 10; i++) {
+				for (int j = i; j < 10; j++) {
+					double v = committed.ata[k++];
+					mag_cal_workspace.ata[i * 10 + j] = v;
+					mag_cal_workspace.ata[j * 10 + i] = v;
+				}
+			}
+			norm_sum = committed.norm_sum;
+			sample_count = committed.sample_count;
+			rest_state.initialized = false;
+			continue;
+		}
+
+		captured_count++;
+		rest_state.initialized = false;
+		cal_event_step(op, CAL_PHASE_POSE_DONE, captured_count);
+		tracker_events_notify();
+		sensor_calibration_result(feedback, LED_STAGE_ACK);
+		sensor_calibration_stage(feedback, LED_WAIT_MOVE);
+		LOG_INF("Pose %d saved!", captured_count);
+
+		k_msleep(500);
+	}
+
+	if (captured_count_out) {
+		*captured_count_out = captured_count;
+	}
+
+	LOG_INF("Calculating calibration matrix...");
+	cal_event_step(op, CAL_PHASE_FIT, 0);
+	sensor_calibration_stage(feedback, LED_PROCESSING);
+	tracker_events_notify();
+
+	wait_for_threads();
+	int err = magneto_current_calibration(a_inv, mag_cal_workspace.ata, norm_sum, sample_count);
+
+	magneto_reset();
+	if (err) {
+		cal_event_end(op, CAL_OUTCOME_FAILED, CAL_PHASE_FIT, CAL_REASON_FIT_ERROR);
+		tracker_events_notify();
+		return err;
+	}
+
+	LOG_INF("Calibration calculation complete.");
+	return 0;
+}
+
 // Minimum poses required to save a partial accelerometer calibration.
 #define CALIB_MIN_POSES_FOR_PARTIAL 6
 

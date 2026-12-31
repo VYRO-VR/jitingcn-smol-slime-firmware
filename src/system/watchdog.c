@@ -19,12 +19,14 @@ static bool boot_success_marked;
 #include <zephyr/device.h>
 #include <zephyr/init.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/reboot.h>
+#include <zephyr/sys/barrier.h>
 
 LOG_MODULE_REGISTER(watchdog, LOG_LEVEL_INF);
 
 /* Give the hardware WDT fallback its full window before forcing a cold reboot.
- * If the hardware fallback was never actually started, this is what recovers
+ * If logging returns and the hardware fallback was not started, this recovers
  * the device instead of freezing forever in the timeout callback. */
 #ifdef CONFIG_TASK_WDT_HW_FALLBACK
 #define WATCHDOG_SOFT_REBOOT_MS \
@@ -44,6 +46,8 @@ static int channel_ids[WDT_CHANNEL_COUNT];
 
 /* Store timeout values for pause/resume functionality */
 static uint32_t channel_timeouts[WDT_CHANNEL_COUNT];
+#define WATCHDOG_FEED_MIN_INTERVAL_MS 1000
+static int64_t channel_last_feed_ms[WDT_CHANNEL_COUNT];
 
 /* Watchdog state */
 static bool watchdog_initialized = false;
@@ -56,8 +60,6 @@ static const char *channel_names[] = {
 	"connection",
 	"power",
 	"button",
-	"led",
-	"status",
 	"calibration",
 	"scan"
 };
@@ -69,8 +71,6 @@ static const uint32_t default_timeouts[] = {
 	10000,    // connection - depends on esb
 	10000,    // power - increased for boot delay
 	10000,    // button - increased for boot delay
-	30000,   // led - can be suspended
-	15000,   // status - error display cycles
 	60000,   // calibration - long operations
 	10000    // scan - sensor bus discovery/init may need retries
 };
@@ -80,29 +80,31 @@ static const uint32_t default_timeouts[] = {
  */
 static void watchdog_timeout_callback(int channel_id, void *user_data)
 {
+	(void)channel_id;
 	wdt_channel_id_t channel = (wdt_channel_id_t)(intptr_t)user_data;
 
 	/* Disable interrupts to prevent being interrupted */
 	unsigned int key = irq_lock();
 
 	/* Save fault information to retained memory (outside CRC, no update needed) */
-	if (retained) {
-		retained->watchdog_state.last_failed_channel = channel;
-		retained->watchdog_state.last_reset_uptime = k_uptime_get_32();
-		retained->watchdog_state.magic = WATCHDOG_STATE_MAGIC;
-	}
+	retained->watchdog_state.last_failed_channel = channel;
+	retained->watchdog_state.last_reset_uptime = k_uptime_get_32();
+	barrier_dmem_fence_full();
+	retained->watchdog_state.fault_pending = 1;
+
+	LOG_PANIC();
 
 	/* Log critical failure information */
 	LOG_ERR("=== WATCHDOG TIMEOUT ===");
-	LOG_ERR("Failed channel: %d (%s)", channel_id, channel_names[channel]);
+	LOG_ERR("Failed channel: %d (%s)", channel, channel_names[channel]);
 	LOG_ERR("System uptime: %u ms", k_uptime_get_32());
 
 	/* Important: When a callback is provided to task_wdt_add(), the task_wdt
 	 * does NOT automatically reboot. The hardware WDT fallback normally
 	 * resets because this callback never returns. If the hardware fallback
 	 * was not actually started, that spin would freeze the device forever
-	 * with the watchdog appearing dead. Escape deterministically: let the
-	 * hardware WDT have its full fallback window, then force a cold reboot.
+	 * with the watchdog appearing dead. If logging returns, let the hardware
+	 * WDT have its full fallback window, then force a cold reboot.
 	 */
 	LOG_ERR("Waiting up to %d ms for hardware WDT, then rebooting",
 		WATCHDOG_SOFT_REBOOT_MS);
@@ -138,12 +140,13 @@ static void watchdog_timeout_callback(int channel_id, void *user_data)
  */
 static bool should_enter_dfu(void)
 {
-	/* Reset causes remain available after the boot snapshot clears hardware. */
-	if (!watchdog_caused_reset()) {
+	/* A MCUboot build without this recovery entry must keep initializing. */
+	if (IS_ENABLED(CONFIG_BOOTLOADER_MCUBOOT) && !DFU_EXISTS) {
 		return false;
 	}
 
-	if (!retained) {
+	/* Reset causes remain available after the boot snapshot clears hardware. */
+	if (!watchdog_caused_reset()) {
 		return false;
 	}
 
@@ -166,16 +169,14 @@ static void enter_dfu_mode(void)
 	/* Clear reset counter BEFORE entering DFU to prevent looping back into DFU
 	 * when bootloader times out and returns to firmware.
 	 */
-	if (retained) {
-		retained->watchdog_state.reset_count = 0;
+	retained->watchdog_state.reset_count = 0;
 
-		/* Update retained data to persist the cleared counter.
-		 * Note: retained_update() updates CRC and uptime tracking.
-		 * The watchdog_state is outside CRC but this ensures
-		 * proper state management.
-		 */
-		retained_update();
-	}
+	/* Update retained data to persist the cleared counter.
+	 * Note: retained_update() updates CRC and uptime tracking.
+	 * The watchdog_state is outside CRC but this ensures
+	 * proper state management.
+	 */
+	retained_update();
 
 #if CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT
 	NRF_POWER->GPREGRET = ADAFRUIT_DFU_MAGIC_UF2_RESET;
@@ -221,51 +222,37 @@ int watchdog_init(void)
 	for (int i = 0; i < WDT_CHANNEL_COUNT; i++) {
 		channel_ids[i] = -1;
 		channel_timeouts[i] = 0;  /* Will be set when registered */
+		channel_last_feed_ms[i] = -WATCHDOG_FEED_MIN_INTERVAL_MS;
 	}
 
-	/* Process WDT reset state */
-	if (watchdog_caused_reset() && retained) {
+	const bool legacy_loader = !sys_bootloader_supports_recovery();
+	const bool fault_pending = retained->watchdog_state.fault_pending == 1;
+	retained->watchdog_state.fault_pending = 0;
+	if (watchdog_caused_reset()) {
 		LOG_WRN("System was reset by watchdog!");
-
-		/* Check if watchdog_state is valid (magic number matches) */
-		bool state_valid = (retained->watchdog_state.magic == WATCHDOG_STATE_MAGIC);
-
-		if (state_valid) {
-			if (!sys_bootloader_supports_recovery()) {
-				/* Legacy loaders leave the consecutive-reset policy to us. */
-				retained->watchdog_state.reset_count++;
-			}
-			retained->watchdog_state.total_wdt_resets++;
-			LOG_WRN("WDT reset count: %d (total: %d)",
-				watchdog_get_reset_count(),
-				retained->watchdog_state.total_wdt_resets);
-
-			/* Log last failed channel */
-			if (retained->watchdog_state.last_failed_channel < WDT_CHANNEL_COUNT) {
-				LOG_WRN("Last failed channel: %s",
-					channel_names[retained->watchdog_state.last_failed_channel]);
-			}
-
-			/* New loaders already own escalation; never count it twice. */
-			if (!sys_bootloader_supports_recovery() && should_enter_dfu()) {
-				enter_dfu_mode();
-				return 1;  /* Won't reach here */
-			}
-		} else {
-			/* First WDT reset or corrupted state - initialize */
-			LOG_WRN("WDT state not valid, initializing");
-			if (!sys_bootloader_supports_recovery()) {
-				retained->watchdog_state.reset_count = 1;
-			}
-			retained->watchdog_state.total_wdt_resets = 1;
-			retained->watchdog_state.magic = WATCHDOG_STATE_MAGIC;
+		if (legacy_loader) {
+			retained->watchdog_state.reset_count++;
 		}
-	} else if (retained) {
-		if (!sys_bootloader_supports_recovery()) {
-			/* Non-WDT reset ends a legacy consecutive-reset streak. */
-			retained->watchdog_state.reset_count = 0;
+		retained->watchdog_state.total_wdt_resets++;
+		LOG_WRN("WDT reset count: %u (total: %u)",
+			watchdog_get_reset_count(), retained->watchdog_state.total_wdt_resets);
+
+		uint8_t channel = retained->watchdog_state.last_failed_channel;
+		if (!fault_pending || channel >= WDT_CHANNEL_COUNT) {
+			channel = WATCHDOG_CHANNEL_UNKNOWN;
+			retained->watchdog_state.last_failed_channel = channel;
+			retained->watchdog_state.last_reset_uptime = 0;
 		}
-		retained->watchdog_state.magic = WATCHDOG_STATE_MAGIC;
+		LOG_WRN("Last failed channel: %s",
+			channel == WATCHDOG_CHANNEL_UNKNOWN ? "unknown" : channel_names[channel]);
+
+		/* New loaders already own escalation; never count it twice. */
+		if (legacy_loader && should_enter_dfu()) {
+			enter_dfu_mode();
+			return 1;
+		}
+	} else if (legacy_loader) {
+		retained->watchdog_state.reset_count = 0;
 	}
 
 	/* Get the hardware WDT device */
@@ -289,13 +276,6 @@ int watchdog_init(void)
 	return 0;
 }
 
-/**
- * @brief System init function to initialize watchdog
- *
- * This runs at APPLICATION level, AFTER retained_validate() has run.
- * This ensures retained memory is properly validated before we access it.
- * Priority 99 to run after retained_init (priority CONFIG_APPLICATION_INIT_PRIORITY).
- */
 static int watchdog_sys_init(void)
 {
 	return watchdog_init();
@@ -306,7 +286,9 @@ uint8_t watchdog_get_ota_gpregret(void)
 	return saved_gpregret;
 }
 
-/* Initialize watchdog at APPLICATION level, after retained memory is validated */
+/* sys_retained_init (APPLICATION 90) validates the watchdog state first. */
+BUILD_ASSERT(CONFIG_TASK_WDT_CHANNELS >= WDT_CHANNEL_COUNT,
+	     "CONFIG_TASK_WDT_CHANNELS must cover all WDT_CHANNEL_* slots");
 SYS_INIT(watchdog_sys_init, APPLICATION, 99);
 
 int watchdog_register_thread(wdt_channel_id_t channel, uint32_t timeout_ms)
@@ -342,6 +324,7 @@ int watchdog_register_thread(wdt_channel_id_t channel, uint32_t timeout_ms)
 
 	/* Feed immediately after registration to reset the timeout counter */
 	task_wdt_feed(id);
+	channel_last_feed_ms[channel] = k_uptime_get();
 
 	LOG_INF("Registered %s thread with %u ms timeout (channel %d)",
 		channel_names[channel], timeout_ms, id);
@@ -351,7 +334,11 @@ int watchdog_register_thread(wdt_channel_id_t channel, uint32_t timeout_ms)
 void watchdog_feed(wdt_channel_id_t channel)
 {
 	if (watchdog_initialized && (unsigned int)channel < WDT_CHANNEL_COUNT && channel_ids[channel] >= 0) {
-		task_wdt_feed(channel_ids[channel]);
+		int64_t now = k_uptime_get();
+		if (now - channel_last_feed_ms[channel] >= WATCHDOG_FEED_MIN_INTERVAL_MS) {
+			channel_last_feed_ms[channel] = now;
+			task_wdt_feed(channel_ids[channel]);
+		}
 	}
 }
 
@@ -386,32 +373,6 @@ void watchdog_resume(wdt_channel_id_t channel)
 	}
 }
 
-
-
-void watchdog_suspend_all(void)
-{
-	if (watchdog_initialized) {
-		task_wdt_suspend();
-		LOG_DBG("All watchdog channels suspended");
-	}
-}
-
-void watchdog_resume_all(void)
-{
-	if (watchdog_initialized) {
-		task_wdt_resume();
-		LOG_DBG("All watchdog channels resumed");
-	}
-}
-
-const char *watchdog_get_channel_name(wdt_channel_id_t channel)
-{
-	if (channel < WDT_CHANNEL_COUNT) {
-		return channel_names[channel];
-	}
-	return "unknown";
-}
-
 #endif /* CONFIG_TASK_WDT */
 
 #if defined(CONFIG_TASK_WDT) || ADAFRUIT_FAULT_RECOVERY
@@ -425,11 +386,10 @@ uint8_t watchdog_get_reset_count(void)
 	}
 #endif
 #if defined(CONFIG_TASK_WDT)
-	if (retained) {
-		return retained->watchdog_state.reset_count;
-	}
-#endif
+	return retained->watchdog_state.reset_count;
+#else
 	return 0;
+#endif
 }
 
 void watchdog_clear_reset_count(void)
@@ -446,10 +406,8 @@ void watchdog_clear_reset_count(void)
 	}
 #endif
 #if defined(CONFIG_TASK_WDT)
-	if (retained) {
-		retained->watchdog_state.reset_count = 0;
-		retained_update();
-	}
+	retained->watchdog_state.reset_count = 0;
+	retained_update();
 	LOG_INF("WDT reset count cleared");
 #endif
 }

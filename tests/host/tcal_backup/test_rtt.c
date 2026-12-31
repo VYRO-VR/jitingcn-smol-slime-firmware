@@ -12,11 +12,11 @@ static void k_usleep(int us) {
     longjmp(worker_idle, 1);
 }
 #include "rtt_production.h"
-#undef USB_EXISTS
-#define USB_EXISTS 0
+#undef USB_CONSOLE_IS_CDC
+#define USB_CONSOLE_IS_CDC 0
 #include "rtt_worker.inc"
-#undef USB_EXISTS
-#define USB_EXISTS 1
+#undef USB_CONSOLE_IS_CDC
+#define USB_CONSOLE_IS_CDC 1
 static void rtt_receive(const char *text) {
     during_sleep = k_usleep;
     rtt_input = text;
@@ -35,7 +35,26 @@ int main(void) {
     char full[sizeof(saved)]; strcpy(full,saved); strcpy(full+PAYLOAD_CHARS,"\r\n");
     rtt_receive(full); assert(strstr(output,"saved successfully") && !live_allocations);
     compare_model(&expected); cold_restore(); compare_model(&expected);
-    float bias[3]; finish_model(); assert(sensor_tcal_lut_lookup(25,bias) == 0);
+    float bias[3];
+    assert(sensor_tcal_lut_get_computed_count() == 0);
+    assert(sensor_tcal_curve_lookup(25,bias) == 0);
+    assert(sensor_tcal_lut_get_computed_count() == 2);
+    const float expected_bias[3] = {.15250943f, .27596614f, .39942282f};
+    for (unsigned axis = 0; axis < 3; axis++) assert(fabsf(bias[axis] - expected_bias[axis]) < 1e-5f);
+    finish_model(); assert(sensor_tcal_curve_lookup(25,bias) == 0);
+    for (unsigned axis = 0; axis < 3; axis++) assert(fabsf(bias[axis] - expected_bias[axis]) < 1e-5f);
+    seed(1,false);
+    struct retained_fixture boundary_before=*retained;
+    unsigned boundary_writes=persist_calls, boundary_alloc=allocations, boundary_rejected=console_rejected;
+    uint32_t boundary_generation=sensor_tcal_backup_input_generation();
+    rtt_receive("tcal export extra\n");
+    rtt_receive("tcal import extra\n");
+    unchanged(&boundary_before,boundary_writes);
+    assert(allocations==boundary_alloc && console_rejected==boundary_rejected && !sensor_tcal_backup_active());
+    rtt_receive("tcal import a b c d e f\n");
+    unchanged(&boundary_before,boundary_writes);
+    assert(allocations==boundary_alloc && console_rejected==boundary_rejected+1);
+    assert(sensor_tcal_backup_input_generation()==boundary_generation+1);
     /* A valid CRC prefix followed by extra data on that physical line is not a commit. */
     for(unsigned bad=0;bad<4;bad++) {
         seed(1,false); struct retained_fixture before=*retained; unsigned writes=persist_calls;

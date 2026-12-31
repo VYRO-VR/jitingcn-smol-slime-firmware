@@ -40,10 +40,18 @@
 
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 /* Serialize explicit replacements with the measurement's final application. */
-K_MUTEX_DEFINE(sensitivity_lock);
-static uint32_t sensitivity_generation;
+static K_MUTEX_DEFINE(sensitivity_lock);
+static atomic_t sensitivity_generation;
 static uint16_t sensitivity_operation;
 static struct led_token sensitivity_feedback;
+
+/* Initialized before IMU-ready, then updated only by the sensor owner. The
+ * generation and all three axes always describe the same applied epoch. */
+static struct sensitivity_snapshot {
+	float scale[3];
+	uint32_t generation;
+} sensitivity_cache = {{1.0f, 1.0f, 1.0f}, 0};
+static bool sensitivity_cache_seeded;
 
 static void sensitivity_replace_locked(uint8_t reason)
 {
@@ -51,7 +59,73 @@ static void sensitivity_replace_locked(uint8_t reason)
 	sensor_calibration_result(sensitivity_feedback, LED_CANCELLED);
 	sensitivity_feedback = (struct led_token){0};
 	sensitivity_operation = 0;
-	sensitivity_generation++;
+	atomic_inc(&sensitivity_generation);
+}
+
+bool sensor_calibration_sensitivity_init(void)
+{
+	/* Startup validation must share the writers' storage -> sensitivity
+	 * order, including reset-all. It finishes before IMU-ready is published. */
+	sys_warm_transaction_begin();
+	k_mutex_lock(&sensitivity_lock, K_FOREVER);
+	bool healed = false;
+	for (int i = 0; i < 3; i++) {
+		if (!sensor_calibration_sensitivity_valid(retained->gyroSensScale[i])) {
+			retained->gyroSensScale[i] = 1.0f;
+			healed = true;
+		}
+	}
+	if (healed) {
+		/* A later validation can heal retained state, but must not
+		 * mutate the cache after it belongs to the sensor owner. */
+		if (sensitivity_cache_seeded) {
+			atomic_inc(&sensitivity_generation);
+		}
+		retained_update();
+	}
+	if (!sensitivity_cache_seeded) {
+		for (int i = 0; i < 3; i++) {
+			sensitivity_cache.scale[i] = retained->gyroSensScale[i];
+		}
+		sensitivity_cache.generation = (uint32_t)atomic_get(&sensitivity_generation);
+		sensitivity_cache_seeded = true;
+	}
+	k_mutex_unlock(&sensitivity_lock);
+	sys_warm_transaction_end(false);
+	return healed;
+}
+
+void sensor_calibration_apply_sensitivity(float g[3], float delta[3])
+{
+	/* A writer may hold this mutex throughout NVS. Keep the last complete
+	 * sensor-owned snapshot on contention, including its observed epoch. */
+	if ((uint32_t)atomic_get(&sensitivity_generation) != sensitivity_cache.generation &&
+	    k_mutex_lock(&sensitivity_lock, K_NO_WAIT) == 0) {
+		uint32_t gen = (uint32_t)atomic_get(&sensitivity_generation);
+		if (sensitivity_cache.generation != gen) {
+			for (int i = 0; i < 3; i++) {
+				sensitivity_cache.scale[i] = retained->gyroSensScale[i];
+			}
+			sensitivity_cache.generation = gen;
+		}
+		k_mutex_unlock(&sensitivity_lock);
+	}
+	for (int i = 0; i < 3; i++) {
+		g[i] *= sensitivity_cache.scale[i];
+		delta[i] *= sensitivity_cache.scale[i];
+	}
+}
+
+void sensor_calibration_sensitivity_clear_begin(void)
+{
+	/* Reset-all already owns storage, matching the setter's lock order. */
+	k_mutex_lock(&sensitivity_lock, K_FOREVER);
+}
+
+void sensor_calibration_sensitivity_clear_end(void)
+{
+	atomic_inc(&sensitivity_generation);
+	k_mutex_unlock(&sensitivity_lock);
 }
 
 static void sensitivity_step(uint16_t operation_id, struct led_token feedback, uint8_t phase, uint8_t detail)
@@ -88,24 +162,21 @@ static void sensitivity_failed(uint16_t operation_id, struct led_token feedback,
 int sensor_calibration_set_sensitivity(const float degrees[3])
 {
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
-	if (!retained) {
-		return sensor_operation_result(LED_OWNER_SENS, -ENODEV, false);
-	}
 	if (!degrees) {
 		return sensor_operation_result(LED_OWNER_SENS, -EINVAL, false);
 	}
 
 	float scales[3];
 	for (int i = 0; i < 3; i++) {
-		if (!isfinite(degrees[i])) {
+		if (!v_finite(&degrees[i], 1)) {
 			return sensor_operation_result(LED_OWNER_SENS, -EINVAL, false);
 		}
 		float denominator = 1.0f - (degrees[i] / (360.0f * CONFIG_SENSOR_SENS_REV));
-		if (!isfinite(denominator) || fabsf(denominator) < 1e-6f) {
+		if (!v_finite(&denominator, 1) || fabsf(denominator) < 1e-6f) {
 			return sensor_operation_result(LED_OWNER_SENS, -EINVAL, false);
 		}
 		scales[i] = 1.0f / denominator;
-		if (!isfinite(scales[i])) {
+		if (!sensor_calibration_sensitivity_valid(scales[i])) {
 			return sensor_operation_result(LED_OWNER_SENS, -EINVAL, false);
 		}
 	}
@@ -138,9 +209,6 @@ int sensor_calibration_set_sensitivity(const float degrees[3])
 int sensor_calibration_reset_sensitivity(void)
 {
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
-	if (!retained) {
-		return sensor_operation_result(LED_OWNER_SENS, -ENODEV, false);
-	}
 	float scales[3] = {1.0f, 1.0f, 1.0f};
 	#if CONFIG_SENSOR_TCAL_HEATED
 	int reserve_err = sensor_calibration_sensitivity_maintenance_begin();
@@ -170,10 +238,6 @@ int sensor_calibration_reset_sensitivity(void)
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 
 LOG_MODULE_REGISTER(cal_sens, LOG_LEVEL_INF);
-
-/* Latched by sensor_request_calibration_sens() in calibration.c */
-extern uint8_t sens_cal_axis;
-extern uint16_t sens_cal_revolutions;
 
 /* Published progress/outcome for the host (uplink sub-packet type 6).
  *
@@ -235,35 +299,56 @@ void sens_cal_get_report(struct sens_cal_report *out)
 }
 
 // =============================================================================
-#if CONFIG_SENSOR_USE_SENS_CALIBRATION
 // The user spins the tracker a known number of full revolutions about a single
 // axis. We integrate the measured gyro rate over that motion and compare the
 // measured angle against the true angle to derive a per-axis scale factor that
 // corrects cumulative over- or under-rotation.
 #define SENS_CAL_BIAS_SAMPLE_MS 1000    // In-situ bias averaging window
+#define SENS_CAL_REST_RATE_DPS 2.0f     // Discard an untriggered candidate only at rest
 #define SENS_CAL_START_RATE_DPS 30.0f   // Rate that counts as "spin started"
 #define SENS_CAL_STOP_RATE_DPS 10.0f    // Rate that counts as "spin stopped"
 #define SENS_CAL_STOP_DWELL_MS 1000     // Rate must stay low this long to stop
 #define SENS_CAL_START_TIMEOUT_MS 30000 // Give up waiting for the spin to start
 #define SENS_CAL_SPIN_TIMEOUT_MS 60000  // Give up waiting for the spin to finish
 #define SENS_CAL_MIN_FRACTION 0.85f     // Require near-complete expected angle before stopping
-#define SENS_CAL_MIN_SCALE 0.9f         // Reject implausible results (likely wrong turn count)
-#define SENS_CAL_MAX_SCALE 1.1f
 #define SENS_CAL_WARN_OFF_AXIS_RATIO 0.10f
 #define SENS_CAL_MAX_OFF_AXIS_RATIO 0.25f
 
-void sensor_calibrate_sens(void)
+struct sensitivity_stream {
+	uint32_t sequence;
+	bool started;
+};
+
+static int sensitivity_wait_sample(struct sensor_gyro_sample *sample,
+	struct sensitivity_stream *stream, k_timeout_t timeout)
+{
+	int err = sensor_wait_gyro(sample, timeout);
+	if (err) {
+		return err;
+	}
+	if (!v_finite(sample->v, 3) || !v_finite(&sample->dt, 1) || sample->dt <= 0.0f) {
+		return -EINVAL;
+	}
+	/* Backlog before the bias window is not part of this measurement. Once
+	 * collection starts, every represented interval must remain contiguous. */
+	if (stream->started && sample->sequence != stream->sequence + 1U) {
+		return -EOVERFLOW;
+	}
+	stream->sequence = sample->sequence;
+	stream->started = true;
+	return 0;
+}
+
+void sensor_calibrate_sens(uint8_t axis, uint16_t revolutions)
 {
 	const uint16_t operation_id = sensor_calibration_current_operation();
 	const struct led_token feedback = sensor_calibration_current_feedback();
 	const uint32_t collection_generation = sensor_calibration_current_generation();
 	k_mutex_lock(&sensitivity_lock, K_FOREVER);
-	const uint32_t generation = sensitivity_generation;
+	const uint32_t generation = (uint32_t)atomic_get(&sensitivity_generation);
 	sensitivity_operation = operation_id;
 	sensitivity_feedback = feedback;
 	k_mutex_unlock(&sensitivity_lock);
-	uint8_t axis = sens_cal_axis;
-	uint16_t revolutions = sens_cal_revolutions;
 
 	sens_cal_report_axis = axis > 2 ? 0 : axis;
 	sens_cal_report_deg = 0;
@@ -285,7 +370,8 @@ void sensor_calibrate_sens(void)
 		(double)expected_deg
 	);
 
-	float g[3];
+	struct sensor_gyro_sample sample;
+	struct sensitivity_stream stream = {0};
 
 	// 1. Wait for the tracker to be held still before measuring bias.
 	sensor_calibration_stage(feedback, LED_WAIT_STILL);
@@ -299,38 +385,30 @@ void sensor_calibrate_sens(void)
 		return;
 	}
 
-	// 2. Measure the in-situ gyro bias. sensor_wait_gyro returns
-	//    raw samples (before bias and sensitivity are applied), so we average a
-	//    short window here rather than relying on the stored gyro bias.
+	// 2. Measure raw in-situ bias over represented sensor time, not dequeue
+	//    time. Weight by interval so a changing sample period remains correct.
 	sens_cal_publish(SENS_CAL_PHASE_BIAS, SENS_CAL_RESULT_NONE, 0);
 	sensitivity_step(operation_id, feedback, CAL_PHASE_COLLECT, 0);
 	double bias_sum[3] = {0.0, 0.0, 0.0};
-	int bias_count = 0;
-	int64_t bias_start = k_uptime_get();
-	while (k_uptime_get() - bias_start < SENS_CAL_BIAS_SAMPLE_MS) {
-		if (sensor_wait_gyro(g, K_MSEC(1000))) {
-			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_GYRO_TIMEOUT, 0);
-			LOG_WRN("Sensitivity calibration: gyro timeout during bias, aborting");
-			printk("Gyro sensitivity auto-calibration failed: gyro timeout while measuring bias.\n");
-			sensitivity_failed(operation_id, feedback, CAL_PHASE_COLLECT, CAL_REASON_SAMPLE_TIMEOUT);
+	double bias_time = 0.0; // Bounded by the one-second collection window.
+	while (bias_time < SENS_CAL_BIAS_SAMPLE_MS * 1e-3) {
+		if (sensitivity_wait_sample(&sample, &stream, K_MSEC(1000))) {
+			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_NO_BIAS_SAMPLES, 0);
+			LOG_WRN("Sensitivity calibration: missing or invalid gyro interval during bias");
+			printk("Gyro sensitivity auto-calibration failed: missing or invalid bias interval.\n");
+			sensitivity_failed(operation_id, feedback, CAL_PHASE_COLLECT, CAL_REASON_INSUFFICIENT_SAMPLES);
 			return;
 		}
+		double sample_dt = (double)sample.dt;
 		for (int i = 0; i < 3; i++) {
-			bias_sum[i] += (double)g[i];
+			bias_sum[i] += (double)sample.v[i] * sample_dt;
 		}
-		bias_count++;
+		bias_time += sample_dt;
 		watchdog_feed(WDT_CHANNEL_CALIBRATION);
-	}
-	if (bias_count == 0) {
-		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_NO_BIAS_SAMPLES, 0);
-		LOG_WRN("Sensitivity calibration: no bias samples, aborting");
-		printk("Gyro sensitivity auto-calibration failed: no bias samples.\n");
-		sensitivity_failed(operation_id, feedback, CAL_PHASE_COLLECT, CAL_REASON_INSUFFICIENT_SAMPLES);
-		return;
 	}
 	float gyro_bias[3];
 	for (int i = 0; i < 3; i++) {
-		gyro_bias[i] = (float)(bias_sum[i] / bias_count);
+		gyro_bias[i] = (float)(bias_sum[i] / bias_time);
 	}
 	LOG_INF(
 		"Sensitivity calibration: bias %.4f %.4f %.4f dps",
@@ -341,82 +419,94 @@ void sensor_calibrate_sens(void)
 
 	if (feedback.session) {
 		k_mutex_lock(&sensitivity_lock, K_FOREVER);
-		if (generation == sensitivity_generation && sensor_calibration_generation_valid(collection_generation)) {
+		if (generation == (uint32_t)atomic_get(&sensitivity_generation) && sensor_calibration_generation_valid(collection_generation)) {
 			sensor_calibration_result(feedback, LED_STAGE_ACK);
 		}
 		k_mutex_unlock(&sensitivity_lock);
 	}
 
-	// 3. Arm and wait for the user to start spinning.
+	// Preserve the whole contiguous motion candidate, including a slow ramp
+	// before the start threshold. Only pretrigger rest discards a candidate.
 	LOG_INF("Sensitivity calibration: spin the tracker about the %c axis now", axis_char);
 	sens_cal_publish(SENS_CAL_PHASE_ARMED, SENS_CAL_RESULT_NONE, 0);
 	sensitivity_step(operation_id, feedback, CAL_PHASE_WAIT_ROTATION, axis);
 	int64_t arm_start = k_uptime_get();
 	int64_t last_wdt = arm_start;
-	float rate = 0.0f;
+	int64_t spin_start = 0;
+	double measured = 0.0;
+	double axis_motion = 0.0;
+	double off_axis_motion = 0.0;
+	double below_time = 0.0; // Only the current stop-dwell window.
+	bool recording = false;
+	bool finished = false;
+	int64_t last_progress = 0;
 	while (true) {
-		if (k_uptime_get() - arm_start >= SENS_CAL_START_TIMEOUT_MS) {
+		if (!recording && k_uptime_get() - arm_start >= SENS_CAL_START_TIMEOUT_MS) {
 			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_NO_SPIN, 0);
 			LOG_WRN("Sensitivity calibration: no spin detected, aborting");
 			printk("Gyro sensitivity auto-calibration failed: no spin detected.\n");
 			sensitivity_failed(operation_id, feedback, CAL_PHASE_WAIT_ROTATION, CAL_REASON_START_TIMEOUT);
 			return;
 		}
-		if (sensor_wait_gyro(g, K_MSEC(1000))) {
-			continue; // Tolerate occasional waits while watching for the start
+		if (recording && k_uptime_get() - spin_start >= SENS_CAL_SPIN_TIMEOUT_MS) {
+			break;
 		}
-		rate = g[axis] - gyro_bias[axis];
+		int err = sensitivity_wait_sample(&sample, &stream, K_MSEC(1000));
+		if (err) {
+			if (recording) {
+				sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_GYRO_TIMEOUT, 0);
+				LOG_WRN("Sensitivity calibration: missing or invalid gyro interval, aborting");
+				printk("Gyro sensitivity auto-calibration failed: missing or invalid gyro interval.\n");
+				sensitivity_failed(operation_id, feedback, CAL_PHASE_RECORD_ROTATION, CAL_REASON_INSUFFICIENT_SAMPLES);
+				return;
+			}
+			if (err == -EOVERFLOW || err == -EINVAL) {
+				sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_GYRO_TIMEOUT, 0);
+				sensitivity_failed(operation_id, feedback, CAL_PHASE_WAIT_ROTATION, CAL_REASON_INSUFFICIENT_SAMPLES);
+				return;
+			}
+			continue; // Wall-clock timeout still bounds a missing stream.
+		}
+		if (recording && k_uptime_get() - spin_start >= SENS_CAL_SPIN_TIMEOUT_MS) {
+			break;
+		}
+		float rate = sample.v[axis] - gyro_bias[axis];
 		if (k_uptime_get() - last_wdt >= 1000) {
 			watchdog_feed(WDT_CHANNEL_CALIBRATION);
 			last_wdt = k_uptime_get();
 		}
-		if (fabsf(rate) > SENS_CAL_START_RATE_DPS) {
-			break;
+		if (!recording) {
+			if (fabsf(rate) < SENS_CAL_REST_RATE_DPS) {
+				measured = 0.0;
+				axis_motion = 0.0;
+				off_axis_motion = 0.0;
+				continue;
+			}
+			if (fabsf(rate) > SENS_CAL_START_RATE_DPS) {
+				LOG_INF("Sensitivity calibration: recording");
+				sens_cal_publish(SENS_CAL_PHASE_RECORDING, SENS_CAL_RESULT_NONE, 0);
+				sensitivity_step(operation_id, feedback, CAL_PHASE_RECORD_ROTATION, axis);
+				recording = true;
+				spin_start = k_uptime_get();
+				last_wdt = spin_start;
+			}
 		}
-	}
 
-	// 4. Integrate the gyro rate over the spin.
-	//    Use elapsed consumer time for integration, as before. The raw sample
-	//    FIFO preserves vectors but does not carry acquisition timestamps.
-	LOG_INF("Sensitivity calibration: recording");
-	sens_cal_publish(SENS_CAL_PHASE_RECORDING, SENS_CAL_RESULT_NONE, 0);
-	sensitivity_step(operation_id, feedback, CAL_PHASE_RECORD_ROTATION, axis);
-	double measured = 0.0;
-	double axis_motion = 0.0;
-	double off_axis_motion = 0.0;
-	int64_t spin_start = k_uptime_get();
-	int64_t last_ticks = k_uptime_ticks();
-	int64_t below_since = -1; // When the rate first dropped below the stop threshold
-	int64_t last_progress = 0;
-	bool finished = false;
-	last_wdt = spin_start;
-	while (k_uptime_get() - spin_start < SENS_CAL_SPIN_TIMEOUT_MS) {
-		if (sensor_wait_gyro(g, K_MSEC(1000))) {
-			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_GYRO_TIMEOUT, 0);
-			LOG_WRN("Sensitivity calibration: gyro timeout during spin, aborting");
-			printk("Gyro sensitivity auto-calibration failed: gyro timeout during spin.\n");
-			sensitivity_failed(operation_id, feedback, CAL_PHASE_RECORD_ROTATION, CAL_REASON_SAMPLE_TIMEOUT);
-			return;
-		}
-		int64_t now_ticks = k_uptime_ticks();
-		double dt = (double)k_ticks_to_us_near64(now_ticks - last_ticks) * 1e-6;
-		last_ticks = now_ticks;
-
-		rate = g[axis] - gyro_bias[axis];
+		// Every represented interval, including the trigger, is integrated once.
+		double dt = sample.dt;
 		measured += (double)rate * dt;
 		axis_motion += fabs((double)rate) * dt;
 		double off_axis_rate_sq = 0.0;
 		for (int i = 0; i < 3; i++) {
 			if (i != axis) {
-				double off_rate = (double)(g[i] - gyro_bias[i]);
+				double off_rate = (double)(sample.v[i] - gyro_bias[i]);
 				off_axis_rate_sq += off_rate * off_rate;
 			}
 		}
 		off_axis_motion += sqrt(off_axis_rate_sq) * dt;
 
-		if (k_uptime_get() - last_wdt >= 1000) {
-			watchdog_feed(WDT_CHANNEL_CALIBRATION);
-			last_wdt = k_uptime_get();
+		if (!recording) {
+			continue;
 		}
 
 		// Publish the accumulated angle a few times a second so the host can drive
@@ -432,14 +522,13 @@ void sensor_calibrate_sens(void)
 		// after at least a minimum fraction of the expected angle has been covered.
 		// This keeps a brief pause mid-spin from ending the measurement early.
 		if (fabsf(rate) < SENS_CAL_STOP_RATE_DPS && fabs(measured) >= (double)(expected_deg * SENS_CAL_MIN_FRACTION)) {
-			if (below_since < 0) {
-				below_since = k_uptime_get();
-			} else if (k_uptime_get() - below_since >= SENS_CAL_STOP_DWELL_MS) {
+			below_time += dt;
+			if (below_time >= SENS_CAL_STOP_DWELL_MS * 1e-3) {
 				finished = true;
 				break;
 			}
 		} else {
-			below_since = -1;
+			below_time = 0.0;
 		}
 	}
 
@@ -454,13 +543,6 @@ void sensor_calibrate_sens(void)
 	sensitivity_step(operation_id, feedback, CAL_PHASE_VALIDATE, 0);
 	float measured_deg = (float)fabs(measured);
 	sens_cal_report_deg = measured_deg >= 65535.0f ? 65535 : (uint16_t)measured_deg;
-	if (measured_deg < 1e-3f) {
-		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_ANGLE_TOO_SMALL, 0);
-		LOG_WRN("Sensitivity calibration: measured angle too small, aborting");
-		printk("Gyro sensitivity auto-calibration failed: measured angle too small.\n");
-		sensitivity_failed(operation_id, feedback, CAL_PHASE_VALIDATE, CAL_REASON_QUALITY);
-		return;
-	}
 
 	// Want measured_deg * scale == expected_deg, independent of rotation direction.
 	float scale = expected_deg / measured_deg;
@@ -476,10 +558,16 @@ void sensor_calibrate_sens(void)
 	);
 	LOG_INF("Sensitivity calibration: computed scale %.5f", (double)scale);
 
-	if (!v_finite(&scale, 1)) {
-		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_INVALID_SCALE, 0);
-		LOG_WRN("Sensitivity calibration: computed non-finite scale, not applied");
-		printk("Gyro sensitivity auto-calibration rejected: invalid scale. Nothing saved.\n");
+	if (!sensor_calibration_sensitivity_valid(scale)) {
+		if (measured_deg < 1e-3f) {
+			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_ANGLE_TOO_SMALL, 0);
+		} else if (!v_finite(&scale, 1)) {
+			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_INVALID_SCALE, 0);
+		} else {
+			sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_SCALE_RANGE, sens_cal_scale_q12(scale));
+		}
+		LOG_WRN("Sensitivity calibration: computed invalid scale, not applied");
+		printk("Gyro sensitivity auto-calibration rejected: scale outside 0.9..1.1. Nothing saved.\n");
 		sensitivity_failed(operation_id, feedback, CAL_PHASE_VALIDATE, CAL_REASON_INVALID_MODEL);
 		return;
 	}
@@ -500,46 +588,13 @@ void sensor_calibrate_sens(void)
 		return;
 	}
 
-	// Reject implausible results. The firmware cannot distinguish a wrong revolution
-	// count from a genuinely large sensitivity error, so a scale far from 1.0 most
-	// likely means the wrong number of turns was performed.
-	if (scale < SENS_CAL_MIN_SCALE || scale > SENS_CAL_MAX_SCALE) {
-		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_SCALE_RANGE, sens_cal_scale_q12(scale));
-		LOG_WRN(
-			"Sensitivity calibration: scale %.5f out of range [%.2f, %.2f], not applied",
-			(double)scale,
-			(double)SENS_CAL_MIN_SCALE,
-			(double)SENS_CAL_MAX_SCALE
-		);
-		printk(
-			"Gyro sensitivity auto-calibration rejected: measured %.2f deg for %.2f deg, scale %.5f outside "
-			"%.2f..%.2f. Equivalent sens diff over %u rev: %.3f deg. Nothing saved.\n",
-			(double)measured_deg,
-			(double)expected_deg,
-			(double)scale,
-			(double)SENS_CAL_MIN_SCALE,
-			(double)SENS_CAL_MAX_SCALE,
-			(unsigned int)CONFIG_SENSOR_SENS_REV,
-			(double)equivalent_diff_deg
-		);
-		sensitivity_failed(operation_id, feedback, CAL_PHASE_VALIDATE, CAL_REASON_INVALID_MODEL);
-		return;
-	}
-
-	if (!retained) {
-		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_NO_RETAINED, sens_cal_scale_q12(scale));
-		LOG_ERR("Sensitivity calibration: retained data unavailable, not applied");
-		printk("Gyro sensitivity auto-calibration failed: retained data unavailable.\n");
-		sensitivity_failed(operation_id, feedback, CAL_PHASE_APPLIED, CAL_REASON_SENSOR_UNAVAILABLE);
-		return;
-	}
-
 	sys_warm_transaction_begin();
 	k_mutex_lock(&sensitivity_lock, K_FOREVER);
-	if (generation != sensitivity_generation || !sensor_calibration_generation_valid(collection_generation)) {
+	if (generation != (uint32_t)atomic_get(&sensitivity_generation) || !sensor_calibration_generation_valid(collection_generation)) {
 		bool cancelled = !sensor_calibration_generation_valid(collection_generation);
 		k_mutex_unlock(&sensitivity_lock);
 		sys_warm_transaction_end(false);
+		sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_NONE, sens_cal_scale_q12(scale));
 		if (cancelled) {
 			cal_event_end(operation_id, CAL_OUTCOME_CANCELLED, CAL_PHASE_APPLY_PENDING, CAL_REASON_RESET);
 			sensor_calibration_result(feedback, LED_CANCELLED);
@@ -548,6 +603,7 @@ void sensor_calibrate_sens(void)
 		return;
 	}
 	retained->gyroSensScale[axis] = scale;
+	atomic_inc(&sensitivity_generation);
 	cal_event_end(operation_id, CAL_OUTCOME_SUCCESS, CAL_PHASE_APPLIED, CAL_REASON_NONE);
 	sensitivity_operation = 0;
 	sensitivity_feedback = (struct led_token){0};
@@ -559,12 +615,12 @@ void sensor_calibrate_sens(void)
 	}
 	k_mutex_unlock(&sensitivity_lock);
 	sys_warm_transaction_end(false);
+	sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_OK, sens_cal_scale_q12(scale));
 	sensor_calibration_result(feedback, storage_err < 0 ? LED_APPLIED_NOT_SAVED : LED_SUCCESS);
 	if (operation_id) {
 		tracker_events_notify();
 	}
 
-	sens_cal_publish(SENS_CAL_PHASE_DONE, SENS_CAL_RESULT_OK, sens_cal_scale_q12(scale));
 	LOG_INF("Sensitivity calibration: axis %c scale set to %.5f", axis_char, (double)scale);
 	if (off_axis_ratio > SENS_CAL_WARN_OFF_AXIS_RATIO) {
 		printk(
@@ -591,6 +647,5 @@ void sensor_calibrate_sens(void)
 		LOG_ERR("Sensitivity calibration applied in RAM; persistence failed: %d", storage_err);
 	}
 }
-#endif
 
 #endif /* CONFIG_SENSOR_USE_SENS_CALIBRATION */

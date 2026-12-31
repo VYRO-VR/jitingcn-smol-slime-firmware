@@ -54,18 +54,18 @@ static struct {
 	uint32_t summary_time, norm_count;
 	float field, dip, candidate_field, reference_norm, reference_dip;
 	float norm_mean, norm_var, dir_bias, center[3], last_dir[3], last_raw[3];
+	float validation_norm, validation_dip;
+	int replacement_error;
+	struct led_token replacement_feedback;
+	struct online_mag_diagnostics diagnostics;
 	uint16_t recent_count, admitted_since_fit;
 	uint16_t operation, cancelled_operation, replacement_operation;
 	uint8_t cancel_reason;
 	uint8_t updates, phase;
 	bool enabled, suspended, fitter, started, replace_pending, ref_pending;
 	bool trusted, dip_known, trial, unchanged, candidate_dip_known;
-	float validation_norm, validation_dip;
 	bool validation_dip_known;
-	struct led_token replacement_feedback;
 	bool replacement_applied, replacement_stored;
-	int replacement_error;
-	struct online_mag_diagnostics diagnostics;
 } online;
 static int online_config_storage_error; /* Serialized by the storage transaction. */
 
@@ -342,13 +342,28 @@ static bool apply_replacement_locked(void)
 	return true;
 }
 
+static bool rollback_cancelled_trial_locked(void)
+{
+	if (online.served == online.generation || !online.trial) {
+		return false;
+	}
+	memcpy(magBAinv, previous, sizeof(previous));
+	online.trial = false;
+	reference_locked(online.dip_known ? online.field : 0, online.dip_known ? online.dip : 0);
+	return true;
+}
+
 /* A disabled magnetometer still has a real sensor-frame model consumer. */
 void magneto_online_apply_pending(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&online_lock);
 	bool applied = apply_replacement_locked();
+	bool rolled_back = rollback_cancelled_trial_locked();
+	if (rolled_back) {
+		finish_cancel_locked();
+	}
 	k_spin_unlock(&online_lock, key);
-	if (applied) {
+	if (applied || rolled_back) {
 		tracker_events_notify();
 	}
 }
@@ -358,11 +373,7 @@ static void service_locked(uint32_t now)
 {
 	apply_replacement_locked();
 	if (online.served != online.generation) {
-		if (online.trial) {
-			memcpy(magBAinv, previous, sizeof(previous));
-			online.trial = false;
-			reference_locked(online.dip_known ? online.field : 0, online.dip_known ? online.dip : 0);
-		}
+		rollback_cancelled_trial_locked();
 		finish_cancel_locked();
 		/* Cancellation invalidates the fit immediately, but its borrowed
 		 * memory is not reusable until the fitter explicitly releases it. */
@@ -555,7 +566,6 @@ int sensor_calibration_set_online_mag_enabled(bool enabled)
 	int err = sys_write(MAG_ONLINE_CALIBRATION_ID, &retained->mag_online_calibration_mode, &mode, sizeof(mode));
 	online_config_storage_error = err;
 	sys_warm_transaction_end(false);
-	LOG_INF("Online mag calibration %s (persisted)", enabled ? "enabled" : "disabled");
 	return sensor_operation_result(LED_OWNER_MAG, err, true);
 }
 
@@ -987,7 +997,7 @@ void sensor_calibration_online_mag_sample(const float raw[3], const float up[3],
 	} else {
 		service_locked(now);
 	}
-	if (online.served != online.generation || !online.enabled || online.suspended || online_hold() || (magneto_progress & 0x80)) {
+	if (online.served != online.generation || !online.enabled || online.suspended || online_hold() || sensor_manual_mag_collecting()) {
 		goto out;
 	}
 	if ((online.phase == VALIDATING || online.phase == PROBATION || online.phase == CONFIRMATION_READY)
@@ -1206,7 +1216,7 @@ bool sensor_calibration_online_mag_check(void)
 	if (!online.enabled || online.suspended || online_hold() || online.fitter || online.phase != TRAINING
 		|| online.served != online.generation || online.recent_count < MAG_CAL_MIN_SAMPLES
 		|| online.admitted_since_fit < 32 || ELAPSED(now, online.last_check) < ONLINE_CHECK_MS
-		|| (magneto_progress & 0x80)) {
+		|| sensor_manual_mag_collecting()) {
 		k_spin_unlock(&online_lock, key);
 		return false;
 	}

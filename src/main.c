@@ -21,6 +21,9 @@
 	THE SOFTWARE.
 */
 #include "globals.h"
+#include "thread_priority.h"
+#include "system/clock_control.h"
+#include "system/led.h"
 #include "system/system.h"
 #include "system/uptime.h"
 #if CONFIG_CUSTOMER_INFO
@@ -29,6 +32,8 @@
 // #include "timer.h"
 #include "connection/esb.h"
 #include "sensor/sensor.h"
+
+#include <stdint.h>
 
 #include <zephyr/sys/reboot.h>
 #include <zephyr/drivers/gpio.h>
@@ -54,8 +59,6 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define BUTTON_EXISTS true
 #endif
 
-#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
-
 int main(void)
 {
 #if DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, gnd_gpios)
@@ -76,12 +79,13 @@ int main(void)
 #endif
 #endif
 
-	/* Boot is not a new button input. Initialization/link/readiness owners
-	 * publish their real states without an extra startup ACK color change. */
+	led_startup();
 
 	uint8_t reboot_counter = reboot_counter_read();
+#if USER_SHUTDOWN_ENABLED
 	bool booting_from_shutdown
 		= !reboot_counter && (reset_pin_reset || button_read()); // 0 means from user shutdown or failed ram validation
+#endif
 
 	if (button_read()) {
 		while (button_read()) {
@@ -89,8 +93,7 @@ int main(void)
 #if CONFIG_USER_EXTRA_ACTIONS
 				LOG_INF("Button long hold timeout, continuing boot");
 #else
-				LOG_INF("Pairing requested");
-				esb_reset_pair();
+				esb_user_pair();
 #endif
 				break;
 			}
@@ -100,14 +103,12 @@ int main(void)
 
 	bool docked = dock_read();
 
-	uint8_t reset_mode = -1;
-
 	if (reboot_counter == 0) {
 		reboot_counter = 100;
 	} else if (reboot_counter > 200) {
 		reboot_counter = 200; // How did you get here
 	}
-	reset_mode = reboot_counter - 100;
+	uint8_t reset_mode = reboot_counter - 100;
 	if (reset_pin_reset && !docked) // Count pin resets while not docked
 	{
 		reboot_counter++;
@@ -123,7 +124,8 @@ int main(void)
 	if (!reset_pin_reset
 		&& reset_mode
 			   == 0) { // Only need to check once, if the button is pressed again an interrupt is triggered from before
-		reset_mode = -1; // Cancel reset_mode (shutdown)
+		const uint8_t reset_mode_cancelled = UINT8_MAX;
+		reset_mode = reset_mode_cancelled;
 	}
 
 #if USER_SHUTDOWN_ENABLED
@@ -143,14 +145,19 @@ int main(void)
 	}
 #endif
 
-	if (!booting_from_shutdown) {
-		k_usleep(60);
-	}
-
 	sys_reset_mode(reset_mode);
 #if CONFIG_CUSTOMER_INFO
 	customer_info_report(CUSTOMER_INFO_REPORT_LOG_SUMMARY);
 #endif
 
+#if CONFIG_CLOCK_USE_LFXO || CONFIG_CLOCK_USE_LF_SYNTH
+	k_thread_priority_set(k_current_get(), CLOCK_INIT_THREAD_PRIORITY);
+#if CONFIG_CLOCK_USE_LF_SYNTH && !CONFIG_CLOCK_USE_LFXO
+	if (!esb_wait_boot_hfxo()) {
+		return 0;
+	}
+#endif
+	clock_init_external();
+#endif
 	return 0;
 }

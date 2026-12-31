@@ -87,7 +87,7 @@ int led_strip_update_rgb(const struct device *device, struct led_rgb *rgb, size_
 }
 int32_t k_msleep(int32_t duration_ms)
 {
-	assert(duration_ms == 2);
+	assert(duration_ms == 3);
 	slept_ms += duration_ms;
 	hw_advance(host_hw_ms + duration_ms);
 	return 0;
@@ -356,6 +356,25 @@ static void test_interaction_activity_fallback(void)
 	(void)led_hw_write(LED_ROLE_INTERACTION, LED_LEVEL_NOTICE, 10000, -1, NULL);
 	(void)led_hw_write(LED_ROLE_ACTIVITY, LED_LEVEL_NOTICE, 10000, -1, NULL);
 	assert(!lit_channels() && !gate_on && writes == before);
+#endif
+}
+
+static void test_pixel_test_active(void)
+{
+#if HOST_KIND == 7 && CONFIG_LED_GLOBAL_BRIGHTNESS_PPTT == 2000 && HOST_TOTAL_LIMIT == 10000
+	const struct led_behavior *behavior = led_behavior_get(LED_TEST_ACTIVE);
+	static const uint32_t edges[] = {0, 200, 400, 600, 10000, 10200};
+	led_hw_off();
+	for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i) {
+		struct led_envelope envelope = led_timeline_behavior(behavior, edges[i], false, false);
+		assert(!envelope.fading);
+		assert(led_hw_write(behavior->role, behavior->level, envelope.value_pptt, -1, NULL));
+		if (i % 2 == 0) {
+			assert(gate_on && output[0] == 3 && output[1] == 0 && output[2] == 5);
+		} else {
+			assert(!gate_on && !lit_channels());
+		}
+	}
 #endif
 }
 
@@ -841,10 +860,9 @@ static void test_pixel_press_exit(void)
 					held += held_trace[begin + offset][channel];
 					ideal += ideal_peak * (1 - (begin + offset + 0.5L) / 1000);
 				}
-				/* The real pixel rail needs its unchanged 2ms settling edge
-				 * after the marker. Include that initial black hold explicitly. */
+				/* Include the 3 ms rail startup after the black marker. */
 				long double bound = 10.0L / window + 0.12L
-					+ (begin < 2 ? ideal_peak * (2 - begin) / window : 0);
+					+ (begin < 3 ? ideal_peak * (3 - begin) / window : 0);
 				assert(absolute_error(held - ideal) / window < bound);
 			}
 		}
@@ -967,6 +985,7 @@ int main(int argc, char **argv)
 	test_failure_and_terminal_cutoff();
 	test_failed_pixel_frame_retry();
 	test_interaction_activity_fallback();
+	test_pixel_test_active();
 	test_pixel_hue_quantization();
 	test_pixel_breathe_carry();
 	test_pixel_dark_tail();

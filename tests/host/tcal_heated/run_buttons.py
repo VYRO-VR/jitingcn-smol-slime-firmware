@@ -5,16 +5,30 @@ import subprocess
 import tempfile
 
 from run import ROOT, HERE, build_harness
+from c_extract import extract_declaration_from_files, extract_define_from_files, system_sources
+from system_extract import system_function
 
 
 def main():
-    source = (ROOT / "src/system/system.c").read_text()
-    begin = source.index("#if CONFIG_SENSOR_TCAL_HEATED && DT_NODE_HAS_PROP(DT_ALIAS(heater_button), gpios)")
-    end = source.index("#if BUTTON_EXISTS", begin)
+    system = system_sources(ROOT)
+    declarations = (
+        "heater_button", "heated_button_cb", "heated_button_lock", "heated_button_edge",
+        "heated_button_ready", "heated_button_handled", "heated_button_level", "heated_button_changed_at",
+    )
+    production = "\n".join((
+        extract_define_from_files(system, "HEATED_BUTTON_EXISTS"),
+        "#if HEATED_BUTTON_EXISTS",
+        *(extract_declaration_from_files(system, name) for name in declarations),
+        system_function(system, "heated_button_interrupt"),
+        system_function(system, "sys_heated_button_init"),
+        extract_declaration_from_files(system, "sys_heated_button_init"),
+        system_function(system, "heated_button_poll"),
+        "#endif",
+    ))
     fixture = (HERE / "test_heated_button.c").read_text()
     with tempfile.TemporaryDirectory(prefix="heated-button-") as directory:
         for mode in ("p00", "p10", "sw1-only", "heater-only", "disabled"):
-            main_source = fixture.replace("/* PRODUCTION_BUTTON */", source[begin:end])
+            main_source = fixture.replace("/* PRODUCTION_BUTTON */", production)
             main_source = (
                 f"#define TEST_SW1 {int(mode in ('p00', 'sw1-only', 'disabled'))}\n"
                 f"#define TEST_HEATER_ALIAS {int(mode in ('p00', 'heater-only', 'disabled'))}\n"
