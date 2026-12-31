@@ -53,21 +53,22 @@ static inline int sensor_operation_result(enum led_owner owner, int result, bool
 
 /* Sensor feeds data to calibration */
 void sensor_calibration_process_accel(float a[3]);
-/* Sensor owner: delta is old minus new firmware offset (unscaled dps).
+/* Sensor owner: dt is the raw vector's represented physical interval, not
+ * dequeue/delivery time. Delta is old minus new firmware offset (unscaled dps).
  * Return true for a new measured calibration, which resets residual bias. */
-bool sensor_calibration_process_gyro(float g[3], float reference_delta[3]);
+bool sensor_calibration_process_gyro(float g[3], float dt, float reference_delta[3]);
+void sensor_calibration_begin_gyro_frame(void);
+void sensor_calibration_end_gyro_frame(void);
+void sensor_calibration_set_tcal_resting(bool resting);
 void sensor_calibration_reset_gyro_reference(void);
 bool sensor_calibration_gyro_reference_pending(void);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 void sensor_calibration_process_mag(float m[3]);
-
-void sensor_calibration_update_sensor_ids(int imu);
-uint8_t sensor_calibration_get_imu_id(void);
-uint8_t *sensor_calibration_get_sensor_data();
+#endif
 
 void sensor_calibration_read(void);
 
 typedef struct {
-	float accel_bias[3];
 	float gyro_bias[3];
 	float accel_matrix[4][3];
 } sensor_imu_calibration_t;
@@ -78,7 +79,7 @@ void sensor_calibration_snapshot(sensor_imu_calibration_t *out);
  * occupied transaction/reset-all barrier, -ESHUTDOWN once terminally closed.
  * Accepted candidates survive suspend/failed rescan for recovery or power drain;
  * reset-all cancels them. Application remains at a sensor frame boundary. */
-int sensor_calibration_commit_bias(const float a_bias[3], const float g_bias[3], bool persist_gyro,
+int sensor_calibration_commit_bias(const float g_bias[3], bool persist_gyro,
 	uint16_t operation_id, struct led_token feedback, int prior_error, uint32_t generation);
 int sensor_calibration_commit_accel(const float matrix[4][3], uint16_t operation_id,
 	struct led_token feedback, bool partial, uint32_t generation);
@@ -91,16 +92,36 @@ void sensor_calibration_prepare_power_down(void);
  * Waits for in-flight persistence and cancels all pre-clear IMU transactions. */
 void sensor_calibration_clear_begin(void);
 void sensor_calibration_clear_end(void);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 /* Reset-all caller holds the storage lock; current live coefficients survive. */
 void sensor_calibration_online_mag_cancel_pending(void);
+#endif
 
 int sensor_calibration_set_sensitivity(const float degrees[3]);
 int sensor_calibration_reset_sensitivity(void);
+/* Shared manual/automatic/load admission: finite gain in inclusive [0.9, 1.1]. */
+bool sensor_calibration_sensitivity_valid(float scale);
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
+/* Calibration startup: validate retained gains and seed the sensor-owned
+ * snapshot before IMU-ready publication. Returns true if an axis was healed.
+ * Later calls never rewrite the snapshot while the sensor may be running. */
+bool sensor_calibration_sensitivity_init(void);
+/* Sensor owner: try a coherent scale/epoch snapshot without waiting. A busy
+ * writer leaves cached gains unchanged. */
+void sensor_calibration_apply_sensitivity(float g[3], float delta[3]);
+/* Reset-all caller owns storage before bracketing retained scale mutation. */
+void sensor_calibration_sensitivity_clear_begin(void);
+void sensor_calibration_sensitivity_clear_end(void);
+#endif
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 int sensor_calibration_validate_mag(float m_inv[][3], bool write);
+#endif
 
 /* Candidate initialization only; live coefficients change through commits. */
 void sensor_calibration_identity_accel(float matrix[4][3]);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 int sensor_calibration_clear_mag(float m_inv[][3], bool write, bool user_feedback);
+#endif
 
 enum sensor_calibration_request_id {
 	CAL_REQUEST_CLEAR = -1,
@@ -127,12 +148,12 @@ enum cal_request_origin {
 /* QUERY returns the pending request ID, or 0 when idle. CLEAR ends sample
  * admission and clears the slot, not a candidate already handed to its owner. */
 int sensor_calibration_request(int id, enum cal_request_origin origin);
+bool sensor_calibration_sampling_pending(void);
 /* Reserve the request slot without starting a collector, in every build. */
 int sensor_calibration_maintenance_begin(void);
 void sensor_calibration_maintenance_end(void);
 uint16_t sensor_calibration_current_operation(void);
 struct led_token sensor_calibration_current_feedback(void);
-int sensor_calibration_current_storage_error(void);
 /* Collection epochs are independent of LED/wire tokens. Zero denotes a direct
  * non-collector transaction; reset-all invalidates every accepted old collector. */
 uint32_t sensor_calibration_current_generation(void);
@@ -142,10 +163,13 @@ void sensor_calibration_invalidate_kind(int kind);
 
 int sensor_request_calibration(void);
 int sensor_request_calibration_accel(void);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 int sensor_request_calibration_mag(void);
+#endif
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 int sensor_request_calibration_sens(uint8_t axis, uint16_t revolutions);
 #endif
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 /* Always service ownership, even when disabled. Gravity is reliable independent
  * 6D up expressed in the raw magnetometer axis basis, never magnetic heading. */
 void sensor_calibration_online_mag_sample(const float raw[3], const float gravity_raw[3], bool gravity_valid);
@@ -162,6 +186,7 @@ void sensor_calibration_online_mag_retained_save(void);
 void sensor_calibration_online_mag_retained_clear(void);
 void sensor_calibration_online_mag_cold_start(void);
 void sensor_calibration_online_mag_prepare_power_down(void);
+#endif
 
 #if CONFIG_SENSOR_USE_TCAL
 
@@ -215,15 +240,14 @@ void sensor_tcal_continuous_motion_detected(void);
 bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality);
 
 // Boot calibration functions
+bool sensor_tcal_boot_quality(float current_temp, tcal_quality_t *quality);
+bool sensor_tcal_boot_calibration_pending(void);
 void sensor_tcal_boot_calibration_check(void);
 int sensor_boot_cal_set_enabled(bool enabled);
-bool sensor_boot_cal_is_completed(void);
 void sensor_boot_cal_get_doffset(float offset[3]);
 void sensor_boot_cal_reset(void); // Reset boot calibration state (call before reboot/shutdown, not before WoM)
 
-// Runtime periodic calibration functions
-void sensor_runtime_calibration_check(bool is_resting);
-void sensor_runtime_cal_get_status(int64_t *last_cal_time, int64_t *rest_duration);
+int64_t sensor_runtime_cal_last_time(void);
 
 // Test function for comparing calibration methods
 void sensor_tcal_test_methods(float temp);

@@ -4,16 +4,13 @@
 
 #include <string.h>
 #include <stdint.h>
+#include <zephyr/kernel.h>
 
 #include "power_battery.h"
 
-#if DT_NODE_HAS_STATUS(DT_NODELABEL(pmic_charger), okay)
-#define BATTERY_SAMPLES 24
-#else
-/* Five 500 ms ADC samples keep nominal fill near the former 24 x 100 ms.
- * Fewer independent measurements do not provide equivalent noise reduction. */
-#define BATTERY_SAMPLES 5
-#endif
+/* At 500 ms per sample, the window spans one 10 s test-mode double flash cycle. */
+#define BATTERY_SAMPLES 20
+#define BATTERY_MIN_SAMPLES 5
 #define BATTERY_PLUG_DEBOUNCE_MS 500
 #define BATTERY_PLUG_SETTLE_MS 3000
 
@@ -24,10 +21,10 @@ static int32_t average_pptt = -1;
 static int16_t last_pptt[BATTERY_SAMPLES - 1] = {[0 ... BATTERY_SAMPLES - 2] = -1};
 static int last_pptt_index = 0;
 static uint8_t samples = 0;
+static int16_t pending_jump_pptt = -1;
 static bool battery_low = false;
 
 static bool device_plugged = false;
-static bool device_charged = false;
 static int64_t last_plug_signal_change_ms = -BATTERY_PLUG_SETTLE_MS;
 
 LOG_MODULE_REGISTER(power_battery, LOG_LEVEL_INF);
@@ -42,6 +39,7 @@ static void reset_battery_filter(void)
 	memset(last_pptt, -1, sizeof(last_pptt));
 	last_pptt_index = 0;
 	samples = 0;
+	pending_jump_pptt = -1;
 	average_pptt = -1;
 	hysteresis_pptt = -1;
 }
@@ -90,18 +88,54 @@ bool power_battery_plug_signal_settling(bool plug_state_debouncing, int64_t now_
 		|| now_ms - last_plug_signal_change_ms < BATTERY_PLUG_SETTLE_MS;
 }
 
+static int16_t remap_pptt(int32_t pptt)
+{
+	// Remap 1–100% to 0–100%; a valid sample below 1% still reports empty.
+	return MAX(pptt - 100, 0) * 100 / 99;
+}
+
 static bool update_battery(int16_t battery_pptt)
 {
 	if (!power_battery_pptt_is_valid(battery_pptt))
 		return false;
 
-	// Plugged state will cause a sudden change in SOC >10%, so reset the sample array
+	// Plugged state will cause a sudden change in SOC >10%, so reset the sample array.
+	// Once warmed up, require two consecutive same-direction >10% samples so an
+	// isolated ADC spike is trimmed out instead of wiping the window and hysteresis.
 	if (average_pptt >= 0 && NRFX_ABS(battery_pptt - average_pptt) > 1000)
 	{
-		if (!device_plugged)
-			LOG_INF("Change to battery SOC: %5.2f%% -> %5.2f%%", (double)average_pptt / 100.0, (double)battery_pptt / 100.0);
-		memset(last_pptt, -1, sizeof(last_pptt)); // reset array
-		samples = 1;
+		if (samples < BATTERY_MIN_SAMPLES || battery_pptt == 0)
+		{
+			if (!device_plugged)
+				LOG_INF("Change to battery SOC: %u.%02u%% -> %u.%02u%%",
+					(unsigned)average_pptt / 100u, (unsigned)average_pptt % 100u,
+					(unsigned)battery_pptt / 100u, (unsigned)battery_pptt % 100u);
+			memset(last_pptt, -1, sizeof(last_pptt)); // reset array
+			last_pptt_index = 0;
+			samples = 1;
+			pending_jump_pptt = -1;
+		}
+		else if (pending_jump_pptt >= 0
+			&& ((battery_pptt > average_pptt) == (pending_jump_pptt > average_pptt)))
+		{
+			if (!device_plugged)
+				LOG_INF("Change to battery SOC: %u.%02u%% -> %u.%02u%%",
+					(unsigned)average_pptt / 100u, (unsigned)average_pptt % 100u,
+					(unsigned)battery_pptt / 100u, (unsigned)battery_pptt % 100u);
+			memset(last_pptt, -1, sizeof(last_pptt)); // reset array
+			last_pptt[0] = pending_jump_pptt;
+			last_pptt_index = 1;
+			samples = 2;
+			pending_jump_pptt = -1;
+		}
+		else
+		{
+			pending_jump_pptt = battery_pptt;
+		}
+	}
+	else
+	{
+		pending_jump_pptt = -1;
 	}
 
 	// Initalize sorted array
@@ -127,14 +161,11 @@ static bool update_battery(int16_t battery_pptt)
 		sorted_pptt[j + 1] = key;
 	}
 
-	/* Retain warmup averaging and the PMIC's middle-75% rule. A full
-	 * five-sample ADC window drops both extremes (middle three), so one
-	 * isolated spike within the SOC reset threshold cannot bias the mean. */
+	/* Retain warmup averaging and middle-75% trimming. Once the window
+	 * reaches BATTERY_MIN_SAMPLES, drop at least one extreme on each side. */
 	uint8_t trim = samples / 8;
-#if !DT_NODE_HAS_STATUS(DT_NODELABEL(pmic_charger), okay)
-	if (samples == BATTERY_SAMPLES)
+	if (samples >= BATTERY_MIN_SAMPLES && samples < 8)
 		trim = 1;
-#endif
 	average_pptt = 0;
 	uint8_t valid_samples = 0;
 	for (uint8_t i = BATTERY_SAMPLES - samples + trim; i < BATTERY_SAMPLES - trim; i++)
@@ -150,31 +181,18 @@ static bool update_battery(int16_t battery_pptt)
 	else
 		average_pptt = battery_pptt;
 
-	// Store the average battery level with hysteresis (Effectively 100-10000 -> 1-100%)
 	if (average_pptt + 100 < hysteresis_pptt) // Lower bound -100pptt
 		hysteresis_pptt = average_pptt + 100;
 	else if (average_pptt > hysteresis_pptt) // Upper bound +0pptt
 		hysteresis_pptt = average_pptt;
 
-	// 0% to battery tracker will reset it, as >1% to 0% is invalid change
-	// Instead, remap 1-100 to 0-100
-	current_battery_pptt = (hysteresis_pptt - 100) * 100 / 99;
+	current_battery_pptt = remap_pptt(hysteresis_pptt);
 	return true;
 }
 
 bool power_battery_device_plugged(void)
 {
 	return device_plugged;
-}
-
-bool power_battery_device_charged(void)
-{
-	return device_charged;
-}
-
-void power_battery_set_charged(bool charged)
-{
-	device_charged = charged;
 }
 
 int32_t power_battery_average_pptt(void)
@@ -195,6 +213,11 @@ int16_t power_battery_calibrated_pptt(void)
 bool power_battery_is_low(void)
 {
 	return battery_low;
+}
+
+bool power_battery_filter_stable(void)
+{
+	return samples >= BATTERY_SAMPLES && pending_jump_pptt < 0 && !battery_low;
 }
 
 static void refresh_battery_low(bool battery_available)
@@ -220,13 +243,49 @@ void power_battery_feed_and_track(bool battery_pptt_valid, bool plug_signal_sett
 		update_battery(battery_pptt);
 	}
 
-	refresh_battery_low(battery_available);
 	bool current_battery_pptt_valid = power_battery_pptt_is_valid(current_battery_pptt);
 
 	sys_update_battery_tracker_voltage(battery_mV, device_plugged || plug_signal_settling);
-	if (current_battery_pptt_valid && !plug_signal_settling
-		&& (samples == BATTERY_SAMPLES || device_plugged))
-		sys_update_battery_tracker(current_battery_pptt, device_plugged);
+	if ((battery_pptt_valid || device_plugged) && current_battery_pptt_valid && !plug_signal_settling
+		&& (samples >= BATTERY_MIN_SAMPLES || device_plugged))
+	{
+		int16_t unhysteretic_pptt = average_pptt == hysteresis_pptt
+			? current_battery_pptt : remap_pptt(average_pptt);
+		int16_t tracked_pptt = sys_update_filtered_battery_tracker(
+			current_battery_pptt, unhysteretic_pptt, device_plugged);
+		if (tracked_pptt != current_battery_pptt)
+		{
+			hysteresis_pptt = (tracked_pptt * 99 + 99) / 100 + 100;
+			current_battery_pptt = tracked_pptt;
+		}
+	}
+	refresh_battery_low(battery_available);
 	if (current_battery_pptt_valid)
 		calibrated_battery_pptt = sys_get_calibrated_battery_pptt(current_battery_pptt);
+}
+
+static struct k_spinlock runtime_lock;
+static uint64_t remaining_runtime_us;
+
+void power_battery_publish_runtime(bool battery_available, int64_t now_ms)
+{
+	// Match the normal RUNTIME packet cadence, not the ADC sampling rate.
+	static int64_t next_publish_ms;
+	bool publish_runtime = battery_available && !device_plugged;
+	if (publish_runtime && now_ms < next_publish_ms)
+		return;
+	next_publish_ms = publish_runtime ? now_ms + 1000 : now_ms;
+	uint64_t runtime_us = publish_runtime
+		? k_ticks_to_us_floor64(sys_get_battery_remaining_time_estimate()) : 0;
+	k_spinlock_key_t key = k_spin_lock(&runtime_lock);
+	remaining_runtime_us = runtime_us;
+	k_spin_unlock(&runtime_lock, key);
+}
+
+uint64_t power_battery_runtime_us(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&runtime_lock);
+	uint64_t runtime_us = remaining_runtime_us;
+	k_spin_unlock(&runtime_lock, key);
+	return runtime_us;
 }

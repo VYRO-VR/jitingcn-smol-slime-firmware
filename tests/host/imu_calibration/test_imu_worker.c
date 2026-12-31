@@ -16,7 +16,7 @@
 #define LOG_INF(...) ((void)0)
 
 static struct host_retained retained_storage;
-struct host_retained *retained = &retained_storage;
+struct host_retained *const retained = &retained_storage;
 static uint16_t requested_operation = 61;
 static unsigned token_reads;
 static int sample_result;
@@ -97,7 +97,7 @@ void sensor_calibration_invalidate_requests(void) {}
 /* Accepted reset admission clears one request kind atomically. */
 void sensor_calibration_invalidate_kind(int kind) { (void)kind; }
 
-/* Warm storage leaves: BMI storage wrapping and guarded writes call these. */
+/* Warm storage leaves used by guarded calibration writes. */
 void sys_warm_transaction_begin(void) {}
 void sys_warm_transaction_mark(uint16_t id, const void *data, size_t size)
 {
@@ -108,9 +108,8 @@ void sys_warm_transaction_mark(uint16_t id, const void *data, size_t size)
 void sys_warm_transaction_end(bool schedule) { (void)schedule; }
 int sys_flush_warm(void) { return 0; }
 
-int sensor_offsetBias(float *a, float *g, float *temp, float *range)
+int sensor_offsetBias(float *g, float *temp, float *range)
 {
-	(void)a;
 	(void)temp;
 	(void)range;
 	g[0] = invalid_candidate ? NAN : 2.0f;

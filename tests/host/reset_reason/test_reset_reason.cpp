@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include "../led_feedback_stub.h"
+#include "thread_priority.h"
 
 #ifndef CONFIG_BOOTLOADER_MCUBOOT
 #define CONFIG_BOOTLOADER_MCUBOOT 0
@@ -80,7 +82,6 @@ static void tracker_events_schedule_boot(bool wake, bool watchdog)
 #define DT_NODE_HAS_PROP(...) 0
 #define BUTTON_EXISTS 1
 #define USER_SHUTDOWN_ENABLED 0
-#define ADAFRUIT_BOOTLOADER 0
 #ifndef CONFIG_USER_EXTRA_ACTIONS
 #define CONFIG_USER_EXTRA_ACTIONS 0
 #endif
@@ -92,12 +93,13 @@ static void tracker_events_schedule_boot(bool wake, bool watchdog)
 struct gpio_spec { int pin; int port; };
 static gpio_spec button0 = {0, 0};
 static int button_cb_data;
-static bool button_held_from_init;
+static bool button_held_from_init, button_wait_release;
 static void button_interrupt_handler() {}
-static void gpio_pin_configure_dt(const gpio_spec *, int) {}
-static void gpio_pin_interrupt_configure_dt(const gpio_spec *, int) {}
+static int gpio_pin_configure_dt(const gpio_spec *, int) { return 0; }
+static int gpio_pin_interrupt_configure_dt(const gpio_spec *, int) { return 0; }
 static void gpio_init_callback(int *, void (*)(), unsigned) {}
-static void gpio_add_callback(int, int *) {}
+static int gpio_add_callback(int, int *) { return 0; }
+static void gpio_remove_callback(int, int *) {}
 static int gpio_pin_get_dt(const gpio_spec *) { return 1; }
 static unsigned nrf_power_gpregret_get(peripheral *p, int) { return p->GPREGRET; }
 static void nrf_power_gpregret_set(peripheral *p, int, unsigned value) { p->GPREGRET = value; }
@@ -107,15 +109,19 @@ static void reboot_counter_write(uint8_t value) { counter_writes.push_back(value
 static bool button_read() { return false; }
 static bool dock_read() { return false; }
 static int system_uptime_since_boot_ms() { return 0; }
-static void esb_reset_pair() {}
+static int esb_user_pair() { return 0; }
 static void k_msleep(int) {}
-static void k_usleep(int) {}
+void led_startup() {} // LED output is covered by the boot/worker fixture.
 static uint8_t applied_reset_mode;
 static void sys_reset_mode(uint8_t mode) { applied_reset_mode = mode; }
 #define CUSTOMER_INFO_REPORT_LOG_SUMMARY 0
 static void customer_info_report(int) {}
+static int *k_current_get() { return &current_priority; }
+static void k_thread_priority_set(int *thread, int priority) { *thread = priority; }
+static bool esb_wait_boot_hfxo() { return true; }
+static void clock_init_external() { assert(current_priority == CLOCK_INIT_THREAD_PRIORITY); }
 
-static struct { struct { uint8_t reset_count; } watchdog_state; } retained_storage, *retained = &retained_storage;
+static struct { struct { uint8_t reset_count; } watchdog_state; } retained_storage, *const retained = &retained_storage;
 static void retained_update() {}
 static bool locked;
 static unsigned inject_marker;
@@ -127,7 +133,25 @@ static unsigned int irq_lock()
 	return 0;
 }
 static void irq_unlock(unsigned int) { assert(locked); locked = false; }
-struct arch_esf {};
+struct k_timer { void (*expire)(k_timer *); };
+#define K_TIMER_DEFINE(name, expire, stop) k_timer name = {expire}
+#define K_MSEC(ms) (ms)
+#define K_NO_WAIT 0
+static k_timer *dfu_timer;
+static unsigned dfu_delay_ms;
+static void k_timer_start(k_timer *timer, unsigned duration, unsigned period)
+{
+	assert(current_stage == APPLICATION && current_priority >= CONFIG_APPLICATION_INIT_PRIORITY);
+	assert(!dfu_timer && !locked && period == 0);
+	dfu_timer = timer;
+	dfu_delay_ms = duration;
+}
+struct arch_esf { struct { uint32_t pc; } basic; };
+#define __noinit
+static void __DMB() {}
+static void retained_dsb() {}
+static char boot_info[96];
+#define printk(...) snprintf(boot_info, sizeof(boot_info), __VA_ARGS__)
 struct rebooted {};
 static unsigned barriers, panics;
 #define ARG_UNUSED(x) (void)(x)
@@ -160,7 +184,9 @@ int main(int argc, char **argv)
 	const bool supported = ADAFRUIT_FAULT_RECOVERY && token == ADAFRUIT_RECOVERY_CAPABILITY;
 	assert(!sys_bootloader_supports_recovery());
 	/* Even a valid unread token cannot authorize E3 before early init. */
-	timer2.CC[0] = 0x01020304;
+	const uint32_t version = reason == 0 ? 0 : reason == 1 ? 0x01020304 :
+				 token == 0 ? 0x000901 : 0x010203;
+	timer2.CC[0] = version;
 	timer2.CC[1] = token;
 	expected_fatal = 0x57;
 	try {
@@ -187,12 +213,41 @@ int main(int argc, char **argv)
 		return a.stage != b.stage ? a.stage < b.stage : a.priority < b.priority;
 	});
 	for (const auto &entry : init_entries) {
+		if (entry.stage == APPLICATION && current_stage != APPLICATION) {
+			assert(timer2.CC[0] == version);
+			timer2.CC[0] = 500; // ESB reuses TIMER2 before the first info command.
+		}
 		current_stage = entry.stage;
 		current_priority = entry.priority;
 		assert(entry.run() == 0);
 	}
 	assert(sys_bootloader_supports_recovery() == supported);
-	assert(timer2.CC[0] == 0x01020304);
+#ifdef HAS_BOOTLOADER_PACKET
+	uint8_t info[4] = {0xff, 0xff, 0xff, 0xff};
+	sys_get_bootloader_info(info);
+	const uint8_t legacy[] = {0xb1, 0, 9, 1};
+	const uint8_t current[] = {0xb1, 1, 2, 3};
+	const uint8_t unknown[] = {0, 0, 0, 0};
+	const uint8_t *expected_info_bytes = !ADAFRUIT_FAULT_RECOVERY ? unknown :
+		version == 0x000901 ? legacy : version == 0x010203 ? current : unknown;
+	assert(!memcmp(info, expected_info_bytes, sizeof(info)));
+#endif
+#ifdef HAS_BOOTLOADER_INFO
+	sys_print_bootloader();
+#if CONFIG_BOOTLOADER_MCUBOOT
+	assert(!strcmp(boot_info, "Bootloader: MCUboot\n"));
+#elif MODEL_SOC == 52 && CONFIG_BUILD_OUTPUT_UF2
+	const char *expected_info = version == 0x000901 ? "Bootloader: UF2 Bootloader 0.9.1\n" :
+				    version == 0x010203 ? "Bootloader: UF2 Bootloader 1.2.3\n" :
+							 "Bootloader: UF2 Bootloader (version unknown)\n";
+	assert(!strcmp(boot_info, expected_info));
+#elif CONFIG_BOARD_HAS_NRF5_BOOTLOADER
+	assert(!strcmp(boot_info, "Bootloader: NRF5 Bootloader\n"));
+#else
+	assert(!strcmp(boot_info, "Bootloader: None\n"));
+#endif
+	assert(timer2.CC[0] == 500);
+#endif
 	assert(timer2.CC[1] == (ADAFRUIT_FAULT_RECOVERY ? 0 : token));
 	/* Reused peripheral state must neither grant nor revoke cached support. */
 	timer2.CC[1] = supported ? 0 : ADAFRUIT_RECOVERY_CAPABILITY;
@@ -205,6 +260,7 @@ int main(int argc, char **argv)
 
 	/* The decision immediately before retained validation must still see pin. */
 	assert(ram_retention_valid == !(reason & 1u));
+	assert(button_wait_release);
 #if MODEL_SOC == 52
 	/* A high button at USB wake must remain visible, not treated as wake hold. */
 	assert(button_read_filtered() == !!(reason & (1u << 20)));
@@ -234,10 +290,31 @@ int main(int argc, char **argv)
 	assert(boot_schedules[0].wake == expected_wake);
 	assert(boot_schedules[0].watchdog == expected_watchdog);
 #endif
+	unsigned startup_marker = marker;
 #if CONFIG_TASK_WDT
-	assert(registers.GPREGRET == (marker >= 0xD0 && marker <= 0xDE ? 0 : marker));
+	if (marker >= 0xD0 && marker <= 0xDE) startup_marker = 0;
+#endif
+#if ADAFRUIT_BOOTLOADER
+	if (counted_pin && startup_marker == 0) startup_marker = ADAFRUIT_DFU_MAGIC_SKIP;
+#endif
+	assert(registers.GPREGRET == startup_marker);
+
+#if ADAFRUIT_BOOTLOADER
+	assert(dfu_timer && dfu_delay_ms == 500);
+	registers.GPREGRET = 0;
+	dfu_timer->expire(dfu_timer);
+	assert(registers.GPREGRET == ADAFRUIT_DFU_MAGIC_SKIP && !locked);
+	for (unsigned pending : {0x57u, 0xA8u, 0x4Eu, 0xE3u, 0xD3u}) {
+		registers.GPREGRET = 0;
+		inject_marker = pending;
+		dfu_timer->expire(dfu_timer);
+		assert(registers.GPREGRET == pending && !locked);
+	}
+	inject_marker = 0;
 #else
-	assert(registers.GPREGRET == marker);
+	assert(!dfu_timer && dfu_delay_ms == 0);
+	sys_skip_dfu();
+	assert(registers.GPREGRET == startup_marker);
 #endif
 #if ADAFRUIT_FAULT_RECOVERY
 	/* Real public API remains functional with CONFIG_TASK_WDT disabled. */

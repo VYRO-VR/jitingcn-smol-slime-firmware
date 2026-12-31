@@ -17,10 +17,18 @@ ROOT = Path(os.environ.get("SOURCE_ROOT", HERE.parents[2])).resolve()
 GLOBALS = r'''
 #pragma once
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <zephyr/kernel.h>
+typedef atomic_int atomic_t;
+typedef int atomic_val_t;
+#define ATOMIC_INIT(val) (val)
+static inline int atomic_set(atomic_t *p, int v) { return atomic_exchange(p, v); }
+static inline int atomic_clear(atomic_t *p) { return atomic_exchange(p, 0); }
+static inline int atomic_get(const atomic_t *p) { return atomic_load(p); }
+static inline int atomic_inc(atomic_t *p) { return atomic_fetch_add(p, 1); }
 #define CONFIG_SENSOR_TCAL_HEATED 1
 #define CONFIG_SENSOR_USE_TCAL 1
 #define CONFIG_SENSOR_USE_ACCEL_CALIBRATION 1
@@ -29,7 +37,6 @@ GLOBALS = r'''
 #define CONFIG_SENSOR_POLY_TEMP_MIN 10
 #define CONFIG_SENSOR_POLY_TEMP_MAX 45
 #define CONFIG_SENSOR_POLY_STEPS_PER_DEGREE 2
-#define CONFIG_SENSOR_POLY_DEGREE 3
 #define CONFIG_SENSOR_TCAL_HEATED_MAX_TEMP_C 50
 #ifndef CONFIG_SENSOR_TCAL_HEATED_TIMEOUT_MIN
 #define CONFIG_SENSOR_TCAL_HEATED_TIMEOUT_MIN 90
@@ -82,15 +89,14 @@ SYSTEM = r'''
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#define MAIN_ACCEL_BIAS_ID 3
 #define MAIN_GYRO_BIAS_ID 4
 #define MAIN_ACC_6_BIAS_ID 7
 #define MAIN_GYRO_TEMP_ID 8
 #define MAIN_GYRO_TCAL_STATE_ID 9
 #define MAIN_GYRO_TCAL_POINTS_ID 10
-#define MAIN_GYRO_TCAL_COEFFS_ID 11
 int sys_write(uint16_t id, void *ptr, const void *data, size_t size);
 void sys_warm_transaction_begin(void);
+bool sys_warm_transaction_try_begin(void);
 void sys_warm_transaction_mark(uint16_t id, const void *data, size_t size);
 void sys_warm_transaction_end(bool schedule);
 void sys_warm_feedback_arm(uint32_t identity);
@@ -118,7 +124,8 @@ static inline bool v_finite(const float *v, size_t n) {
 '''
 
 SCENARIOS = (
-    "admission", "imu_exclusion", "pending_candidate", "reset_barrier",
+    "admission", "imu_exclusion", "pending_candidate", "reset_barrier", "empty_poll_hold",
+    "pre_publish_safety",
     "raw_overshoot", "filtered_overshoot", "raw_rise", "same_sequence",
     "rise_noise", "rise_recovery", "rise_plant", "rise_cadence20", "rise_cadence113",
     "rise_cadence1500", "rise_jitter", "rise_worker", "rise_worker_cut",
@@ -134,6 +141,8 @@ SCENARIOS = (
     "accum_motion", "accum_rate", "accum_abort", "accum_nonfinite",
     "power_during_finalize", "ota_during_finalize", "quantized_rise", "sustained_rise",
     "ordinary_start_stop", "ordinary_reset", "ordinary_maintenance", "pi_feedback",
+    "ordinary_pending", "ordinary_pending_motion", "ordinary_pending_reset",
+    "ordinary_pending_autooff", "ordinary_pending_maintenance", "ordinary_pending_heated",
     "integral_headroom", "slot_boundary", "slot_chatter", "slot_revisit",
     "slot_no_overwrite", "start_dwell", "ordinary_interval_ema", "accum_epoch",
     "stop_empty", "stop_reserved", "stop_one", "stop_two", "stop_three",
@@ -176,16 +185,15 @@ def accumulator_source():
     functions = "\n\n".join(function(name, source) for name in (
         "tcal_accum_reset", "tcal_accum_request_reset", "tcal_accum_apply_reset",
         "tcal_save_point", "tcal_accum_check_accel", "tcal_accum_median",
+        "tcal_pending_point_retry",
         "tcal_accum_commit_blocks", "tcal_accum_flush", "tcal_accum_feed",
         "sensor_tcal_heated_accum_feed", "sensor_tcal_heated_accum_finish",
-        "sensor_tcal_continuous_motion_detected"))
+        "sensor_tcal_continuous_motion_detected",
+        "sensor_tcal_feed_continuous_sample", "sensor_tcal_get_auto_calibration",
+        "sensor_tcal_set_auto_calibration"))
     return "\n".join((
-        '#include <assert.h>\n#include <stdatomic.h>',
-        "typedef atomic_int atomic_t;\ntypedef int atomic_val_t;",
-        "static inline int atomic_set(atomic_t *p, int v) { return atomic_exchange(p, v); }",
-        "static inline int atomic_clear(atomic_t *p) { return atomic_exchange(p, 0); }",
-        "static inline int atomic_get(const atomic_t *p) { return atomic_load(p); }",
-        "static inline int atomic_inc(atomic_t *p) { return atomic_fetch_add(p, 1); }",
+        '#include <assert.h>',
+        "static atomic_t tcal_auto_calibration_enabled;\nvoid sys_cancel_WOM(void);",
         constants, direction_state, state.group(), reset_state,
         aliases, functions, unaliases,
     ))
@@ -201,6 +209,7 @@ def build_harness(work, main_source=None, fast_math=False, feedforward=0, timeou
     work.mkdir(parents=True, exist_ok=True)
     adapters = {
         "globals.h": GLOBALS,
+        "zephyr/sys/atomic.h": "#pragma once\n",
         "sensor/sensor.h": SENSOR,
         "system/system.h": SYSTEM,
         "system/power.h": "#pragma once\n#include <stdbool.h>\nbool heater_external_power_present(void);\nbool heater_power_ready(void);\n",
@@ -226,6 +235,7 @@ def build_harness(work, main_source=None, fast_math=False, feedforward=0, timeou
         f"-DCONFIG_SENSOR_TCAL_HEATED_DEFAULT_KFF={int(feedforward)}",
         f"-DCONFIG_SENSOR_TCAL_HEATED_DEFAULT_KI={int(integral_gain)}",
         f"-DCONFIG_SENSOR_TCAL_HEATED_TIMEOUT_MIN={int(timeout_min)}",
+        "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
         "-include", str(work / "globals.h"), "-I", str(work),
         "-I", str(ROOT / "tests/host/imu_calibration"), "-I", str(ROOT / "src"),
         *(["-ffast-math"] if fast_math else []),

@@ -12,13 +12,11 @@ static K_MUTEX_DEFINE(channel_control_lock);
 static int channel_control_apply(uint8_t stored)
 {
 	k_mutex_lock(&channel_control_lock, K_FOREVER);
-	if (!retained) {
+	int begin_error = esb_channel_control_begin();
+	if (begin_error) {
 		k_mutex_unlock(&channel_control_lock);
-		led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_REJECTED);
-		return -ENODEV;
+		return begin_error;
 	}
-
-	esb_channel_control_begin();
 	int storage_error = sys_write(RF_CHANNEL_ID, &retained->rf_channel, &stored, sizeof(stored));
 	int radio_error = esb_reinitialize();
 	esb_channel_control_end();
@@ -27,7 +25,7 @@ static int channel_control_apply(uint8_t stored)
 	 * may already be changed after either error, never imply link recovery. */
 	int result = storage_error < 0 ? storage_error : radio_error;
 	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), result ? LED_PARTIAL : LED_SUCCESS);
-	return storage_error < 0 ? storage_error : radio_error;
+	return result;
 }
 
 int channel_control_set(int channel)

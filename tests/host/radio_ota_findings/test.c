@@ -5,9 +5,12 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <setjmp.h>
 #include "../led_feedback_stub.h"
-static unsigned irq_lock(void) { return 0; }
-static void irq_unlock(unsigned key) { (void)key; }
+#include "../harness/include/atomic.h"
+static unsigned irq_depth;
+static unsigned irq_lock(void) { return irq_depth++; }
+static void irq_unlock(unsigned key) { assert(irq_depth == key + 1); irq_depth = key; }
 #define ESB_ST_PAIRING 0
 #define LOG_INF(...) ((void)0)
 #define LOG_WRN(...) ((void)0)
@@ -16,7 +19,7 @@ static void irq_unlock(unsigned key) { (void)key; }
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define ESB_DEFAULT_CONFIG {0}
 #define ESB_PROTOCOL_ESB_DPL 1
-#define ESB_BITRATE_2MBPS 2
+#define ESB_BITRATE_2MBPS_BLE 4
 #define ESB_TXMODE_MANUAL_START 3
 #define ESB_MODE_PRX 4
 #define CONFIG_RADIO_TX_POWER 0
@@ -30,25 +33,35 @@ struct esb_config {
     void (*event_handler)(void), (*tx_capture_handler)(void);
 };
 static void event_handler(void) {}
+#if defined(CONFIG_TDMA_DIAGNOSTICS) || defined(CONFIG_CONNECTION_RELAY)
+static unsigned capture_live;
 #ifdef CONFIG_TDMA_DIAGNOSTICS
 static void radio_capture_record(void) {}
-static unsigned capture_live;
 static int radio_capture_init(void) { capture_live = 1; return 0; }
-static void radio_capture_deinit(void) { capture_live = 0; }
+#endif
+static unsigned capture_teardowns;
+static void radio_capture_deinit(void) { capture_live = 0; ++capture_teardowns; }
+#ifdef CONFIG_CONNECTION_RELAY
+static atomic_t capture_rx_acquired;
+static void radio_capture_rx_release(void) { assert(irq_depth); capture_live = 0; }
+#endif
 #endif
 static int esb_radio_lock, lock_depth;
 static void k_mutex_lock(int *lock, int timeout) { lock_depth++; }
 static void k_mutex_unlock(int *lock) { assert(lock_depth > 0); lock_depth--; }
-static bool esb_initialized, own_pong_seen, channel_search, channel_wait_normal;
-static bool channel_found, channel_heard, ping_pending;
-static bool channel_redirect_pending, pair_provisional, pair_ack_pending, pairing_search_active;
+static bool esb_initialized, own_pong_seen, channel_search, channel_wait_normal, layout_confirm_seen;
+static bool receiver_heard_seen, control_seen, relayed_confirm_seen, layout_stale, own_trailer_valid;
+static uint8_t control_member_history;
+static atomic_t channel_found, channel_heard, channel_redirect_pending;
+static bool ping_pending, pair_provisional, pair_ack_pending, pairing_search_active;
 static bool channel_confirm_capable, channel_confirmed, channel_legacy_peer, ping_channel_confirm_sent;
 static uint8_t paired_addr[8], ping_history[80];
 static int esb_conn_state;
 static struct led_token pair_feedback;
 static uint32_t own_pong_time, radio_session_generation;
+static uint32_t control_acquisition_backoff_ms;
 static uint8_t radio_channel, base_addr_0[4], base_addr_1[4], addr_prefix[8];
-static struct { uint8_t rf_channel; } storage, *retained = &storage;
+static struct { uint8_t rf_channel; } storage, *const retained = &storage;
 static uint8_t esb_rf_channel_decode(uint8_t channel) { return channel; }
 static void retained_update(void) {}
 static int fail_step, steps, disable_calls;
@@ -62,17 +75,37 @@ static int esb_set_prefixes(uint8_t *prefix, size_t count) { return step(); }
 static void esb_disable(void) { assert(driver_live); driver_live = false; disable_calls++; }
 static void set_status(int mask, bool value) { connection_error = value; }
 static void esb_clear_time_sync_state(void) {}
-static void tdma_set_enabled(bool enabled) {}
+static bool esb_wake_pending;
+static void esb_signal_wake(void) { esb_wake_pending = true; }
+/* Model the raw radio and TDMA leaves, retaining the production session reset. */
+static int raw_rx_blocked_depth;
+static bool raw_rx_active;
+static int esb_raw_rx_quiesce(void) {
+    if (raw_rx_active) return -ETIMEDOUT;
+    raw_rx_blocked_depth++;
+    return 0;
+}
+static void esb_raw_rx_resume(void) { assert(raw_rx_blocked_depth > 0); raw_rx_blocked_depth--; }
+static bool private_profile, private_stage, private_grant;
+static void tdma_session_reset(void) {
+    assert(irq_depth && raw_rx_blocked_depth);
+    private_profile = private_stage = false;
+}
+static void relay_reset(void) {
+    assert(irq_depth && raw_rx_blocked_depth);
+    private_grant = false;
+}
 static int64_t now_ms;
 static int64_t k_uptime_get(void) { return now_ms; }
-static uint32_t next_ping_deadline_ms;
-static uint32_t atomic_get(uint32_t *value) { return *value; }
+static atomic_t next_ping_deadline_ms;
 static bool ready, guarded, test_enabled, test_wake_delay_valid;
 static uint32_t window_delay, event_deadline;
 static uint64_t test_wake_delay_us;
 static bool esb_ready(void) { return ready; }
 static bool tdma_ping_wake_delay_ms(uint32_t *delay) { *delay = window_delay; return guarded; }
 static bool test_mode_get(void) { return test_enabled; }
+static bool connection_get_data_collection(void) { return false; }
+static bool connection_get_data_collection_batch(void) { return false; }
 static uint64_t k_uptime_ticks(void) { return now_ms * 1000; }
 static uint64_t k_ticks_to_us_near64(uint64_t ticks) { return ticks; }
 static uint64_t test_rate_delay_us(uint64_t now) { return 1000000; }
@@ -82,6 +115,14 @@ static uint32_t tracker_events_deadline(uint32_t now) { return event_deadline; }
 static int sensor_data_snapshot;
 static bool sensor_data_snapshot_m_pending(int *snapshot) { return false; }
 static bool sensor_ids_set;
+#define ATOMIC_INIT(x) (x)
+#define SYS_STATUS_CALIBRATION_RUNNING 32
+static uint32_t battery_generation, status_generation, battery_accepted, status_accepted;
+static bool sensor_rest_confirmed(void) { return false; }
+static bool sensor_manual_mag_collecting(void) { return false; }
+static bool connection_get_ota_suppressed(void) { return false; }
+#include "../../../src/connection/link_supervision.h"
+static enum link_state esb_link_state(void) { return LINK_HEALTHY; }
 static int64_t last_mag_time, last_info_time, last_status_time, last_runtime_time;
 #define K_NO_WAIT 0
 #define K_USEC(us) (us)
@@ -118,7 +159,8 @@ static void k_msleep(unsigned ms) { assert(ms == 500); }
 #include "production.inc"
 #if !LEGACY_CRC16
 static unsigned copy_calls;
-static void ota_flash_copy_from_ram(const struct flash_copy_params *p)
+static jmp_buf copy_reset;
+_Noreturn void ota_flash_copy_from_ram(const struct flash_copy_params *p)
 {
     assert(irq_disabled && MPU->CTRL == 0);
     assert(p->src_addr == 0x80000 && p->dst_addr == 0x10000);
@@ -131,15 +173,16 @@ static void ota_flash_copy_from_ram(const struct flash_copy_params *p)
         assert(!p->settings_addr && !p->settings_words);
     }
     copy_calls++;
+    longjmp(copy_reset, 1);
 }
-static void test_copy_launch(void)
+static void test_copy_launch(bool prepared)
 {
-    for (unsigned prepared = 0; prepared < 2; prepared++) {
-        bl_settings_prepared = prepared;
-        MPU->CTRL = 1; irq_disabled = false;
+    bl_settings_prepared = prepared;
+    MPU->CTRL = 1; irq_disabled = false;
+    if (setjmp(copy_reset) == 0) {
         esb_ota_flash_copy_and_reset(0x80000, 0x10000, 4100);
+        assert(!"copier returned instead of resetting");
     }
-    assert(copy_calls == 2);
 }
 #endif
 
@@ -157,10 +200,45 @@ static void test_initialization(void)
             assert(!capture_live);
 #endif
             fail_step = 0; steps = 0;
-            assert(esb_initialize(false) == 0);
+            esb_wake_pending = false;
+            assert(esb_initialize(false) == 0 && esb_wake_pending);
             assert(esb_initialized && driver_live && steps == 5 && lock_depth == 0);
             assert(radio_channel == (retained_channel ? 42 : RADIO_RF_CHANNEL));
+            own_pong_seen = layout_confirm_seen = receiver_heard_seen = true;
+            control_seen = relayed_confirm_seen = layout_stale = own_trailer_valid = true;
+            control_member_history = 1;
+            control_acquisition_backoff_ms = 5;
+            private_profile = private_stage = private_grant = true;
+#if defined(CONFIG_TDMA_DIAGNOSTICS) || defined(CONFIG_CONNECTION_RELAY)
+            unsigned prior_teardowns = capture_teardowns;
+#endif
+#ifdef CONFIG_CONNECTION_RELAY
+            capture_live = 1; /* Acquired by a private raw RX window. */
+            atomic_set(&capture_rx_acquired, 1);
+            raw_rx_active = true;
             esb_deinitialize();
+            assert(capture_live && esb_initialized && driver_live && !raw_rx_blocked_depth);
+            assert(atomic_get(&capture_rx_acquired));
+            assert(capture_teardowns == prior_teardowns);
+            assert(own_pong_seen && layout_confirm_seen && control_seen);
+            assert(private_profile && private_stage && private_grant);
+            raw_rx_active = false;
+#endif
+            esb_wake_pending = false;
+            esb_deinitialize();
+            assert(esb_wake_pending);
+            assert(!esb_initialized && !driver_live && !lock_depth && !raw_rx_blocked_depth && !irq_depth);
+            assert(!own_pong_seen && !layout_confirm_seen && !receiver_heard_seen && !control_seen);
+            assert(!relayed_confirm_seen && !layout_stale && !own_trailer_valid && !control_member_history);
+            assert(!control_acquisition_backoff_ms);
+#ifdef CONFIG_CONNECTION_RELAY
+            assert(!atomic_get(&capture_rx_acquired));
+#endif
+            assert(!private_profile && !private_stage && !private_grant);
+            assert(storage.rf_channel == (retained_channel ? 42 : ESB_RF_CHANNEL_DEFAULT));
+#if defined(CONFIG_TDMA_DIAGNOSTICS) || defined(CONFIG_CONNECTION_RELAY)
+            assert(!capture_live && capture_teardowns == prior_teardowns + 1);
+#endif
         }
     }
     steps = 0;
@@ -252,7 +330,9 @@ int main(int argc, char **argv)
     else {
 #if !LEGACY_CRC16
         assert(!strcmp(argv[1], "copy"));
-        test_copy_launch();
+        test_copy_launch(true);
+        test_copy_launch(false);
+        assert(copy_calls == 2);
 #else
         assert(!"unknown regression");
 #endif

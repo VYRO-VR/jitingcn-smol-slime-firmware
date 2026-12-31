@@ -78,11 +78,18 @@ static bool host_ignore_charge_wake;
 enum { SYS_STATUS_PLUGGED, SYS_STATUS_SYSTEM_ERROR, SYS_REGULATOR_DCDC, WDT_CHANNEL_POWER };
 static struct { unsigned USBREGSTATUS; } power_registers;
 #define NRF_POWER (&power_registers)
-static int power_wake_sem;
+static int power_wake_sem, power_plan_lock;
+static bool wom_planned;
+static int64_t wom_commit_at;
 static bool plugged, power_init;
+static int power_init_event;
 static int64_t clock_ms, attempts_at[128];
 static unsigned attempts, voltage_updates, soc_updates, shutdowns, watchdogs, waits;
 static bool input_charging, input_charged, input_pmic, input_dock, status_plugged;
+static bool test_active, heater_busy;
+static bool test_mode_get(void) { return test_active; }
+static bool sensor_tcal_heated_busy(void) { return heater_busy; }
+static int last_wait_ms;
 static bool reported_charged, reported_plugged;
 static unsigned boot_shutdowns;
 static bool booting_from_shutdown;
@@ -134,16 +141,25 @@ static void nrf_gpio_pin_latch_clear(unsigned pin)
     stat_latched = false; ++stat_latch_clears;
 }
 static int stat_sources[2], stat_source_count;
+#endif
 static void k_mutex_lock(int *lock, int timeout)
 {
+    (void)timeout;
+    if (lock == &power_plan_lock) return;
+#if CHARGER_STAT_EXISTS
     assert(lock == &charger_stat_lock && !stat_locked);
     stat_locked = true;
+#endif
 }
 static void k_mutex_unlock(int *lock)
 {
+    if (lock == &power_plan_lock) return;
+#if CHARGER_STAT_EXISTS
     assert(lock == &charger_stat_lock && stat_locked);
     stat_locked = false;
+#endif
 }
+#if CHARGER_STAT_EXISTS
 static int gpio_pin_configure(int port, int pin, int flags)
 {
     assert(port == TEST_STAT_PORT && pin == TEST_STAT_PIN);
@@ -189,7 +205,17 @@ static void nrf_gpio_cfg_sense_set(int pin, int sense)
 static void nrf_gpio_cfg_input(int pin, int pull) {}
 bool vbus_read(void);
 bool vin_read(void);
-static void k_usleep(int us) { assert(power_init); }
+static uint32_t k_event_wait(int *event, uint32_t mask, bool reset, int timeout)
+{
+    (void)event; (void)reset; (void)timeout;
+    assert(power_init);
+    return mask;
+}
+static void k_event_post(int *event, uint32_t mask)
+{
+    (void)event; (void)mask;
+}
+static void k_usleep(int us) { (void)us; assert(power_init); }
 static int sys_user_shutdown(void) { ++boot_shutdowns; return 0; }
 #if PLUG_EXISTS
 static struct gpio_fixture charger_plug = {
@@ -247,10 +273,8 @@ enum {
 };
 static const struct device charger_device;
 static const struct device *const charger = &charger_device;
-static bool battery_ok = true, charger_sample_valid;
-static int64_t charger_sample_ms;
-static unsigned fetched_status, pmic_fetches;
-static int64_t k_uptime_get(void);
+static bool battery_ok = true;
+static unsigned fetched_status, pmic_fetches, pmic_vbus_reads, pmic_status_reads;
 int battery_sample(void);
 static int sensor_sample_fetch(const struct device *device)
 {
@@ -268,6 +292,7 @@ static int sensor_channel_get(const struct device *device, int channel, struct s
         return 0;
     }
     assert(channel == SENSOR_CHAN_NPM13XX_CHARGER_STATUS);
+    ++pmic_status_reads;
     if (charger_error) return charger_error;
     *value = (struct sensor_value){fetched_status, 0};
     return 0;
@@ -278,6 +303,7 @@ static int sensor_attr_get(const struct device *device, int channel, int attribu
     assert(device == charger);
     assert(channel == SENSOR_CHAN_NPM13XX_CHARGER_VBUS_STATUS);
     assert(attribute == SENSOR_ATTR_NPM13XX_CHARGER_VBUS_PRESENT);
+    ++pmic_vbus_reads;
     *value = (struct sensor_value){input_pmic, 0};
     return 0;
 }
@@ -288,13 +314,6 @@ static int sensor_value_to_milli(const struct sensor_value *value)
 #endif
 static int last_voltage;
 static bool dock_read(void) { return input_dock; }
-#if !TEST_PMIC
-static int battery_charger_state(bool *pmic, bool *charging, bool *charged)
-{
-    *pmic = input_pmic;
-    return charger_error ? charger_error : -ENOTSUP;
-}
-#endif
 static int16_t read_batt_mV(int *mv)
 {
     assert(attempts < 128);
@@ -319,10 +338,51 @@ static void sys_update_battery_tracker_voltage(int mv, bool charging)
     last_voltage = mv;
 }
 static void sys_update_battery_tracker(int16_t soc, bool charging) { ++soc_updates; }
+static int16_t sys_update_filtered_battery_tracker(int16_t soc, int16_t raw_soc, bool charging)
+{
+    sys_update_battery_tracker(soc, charging);
+    return soc;
+}
 static int16_t sys_get_calibrated_battery_pptt(int16_t soc) { return soc; }
+static uint64_t mock_runtime_ticks;
+static uint64_t sys_get_battery_remaining_time_estimate(void)
+{
+    assert(!irq_depth);
+    return mock_runtime_ticks;
+}
+static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks * 1000; }
+struct k_spinlock { bool held; };
+typedef int k_spinlock_key_t;
+static k_spinlock_key_t k_spin_lock(struct k_spinlock *lock)
+{
+    assert(!lock->held);
+    lock->held = true;
+    return 0;
+}
+static void k_spin_unlock(struct k_spinlock *lock, k_spinlock_key_t key)
+{
+    (void)key;
+    assert(lock->held);
+    lock->held = false;
+}
 static bool sys_system_off(void) { ++shutdowns; return true; }
+static bool sys_WOM(bool force, uint32_t generation)
+{
+    (void)force;
+    (void)generation;
+    assert(!"battery fixture must not submit WOM requests");
+    return false;
+}
+static bool sys_system_reboot(void)
+{
+    assert(!"battery fixture must not submit reboot requests");
+    return false;
+}
 /* The live serializer, not a battery-flag echo, supplies these wire bytes. */
 static uint8_t batt, batt_v;
+static volatile uint32_t battery_generation;
+static void connection_signal_wake(void) { assert(!irq_depth); }
+#define CLAMP(x, lo, hi) ((x) > (hi) ? (hi) : MAX(x, lo))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 static void sys_poweroff(void)
 {
@@ -337,8 +397,12 @@ static void sys_poweroff(void)
 static void watchdog_feed(int channel) { ++watchdogs; }
 static int k_sem_take(int *sem, int timeout)
 {
-    assert(timeout == 100);
+    assert(sem == &power_wake_sem);
+    assert(timeout >= 1 && timeout <= 500);
+    last_wait_ms = timeout;
     ++waits;
+    if (!*sem) return -EAGAIN;
+    *sem = 0;
     return 0;
 }
 #include "production.inc"
@@ -350,6 +414,58 @@ static void tick(int64_t time)
     assert(watchdogs == waits);
     reported_plugged = batt_v >= 186; /* Actual wire charging-voltage threshold. */
     reported_charged = batt == 255;
+}
+static void warm_up(void)
+{
+    for (int i = 0; i < 20; ++i) {
+        tick(i * 500);
+        assert(attempts == (unsigned)i + 1);
+    }
+    assert(samples == 20 && voltage_updates == 20 && last_wait_ms == 500);
+}
+static void expect_sample(int64_t time)
+{
+    unsigned before = attempts;
+    tick(time);
+    assert(attempts == before + 1 && attempts_at[before] == time);
+}
+static void adaptive_cadence(void)
+{
+    warm_up();
+    unsigned updates = soc_updates;
+    for (int t = 10000; t < 14000; t += 500) {
+        tick(t);
+        assert(last_wait_ms == 500);
+    }
+    assert(attempts == (TEST_PMIC ? 28 : 20));
+    assert(voltage_updates == attempts && soc_updates == updates + (TEST_PMIC ? 8 : 0));
+    tick(13999);
+    assert(last_wait_ms == 1);
+    tick(14000);
+    assert(attempts == (TEST_PMIC ? 29 : 21) && attempts_at[attempts - 1] == 14000);
+    unsigned before = attempts;
+    power_wake_sem = 1;
+    tick(14100);
+    assert(attempts == before);
+    expect_sample(14101);
+    test_active = true;
+    expect_sample(14200);
+    before = attempts;
+    tick(14699);
+    assert(attempts == before);
+    expect_sample(14700);
+    test_active = false;
+    expect_sample(14800);
+    input_dock = true;
+    expect_sample(14900);
+    assert(shutdowns == 1);
+    input_dock = false;
+    expect_sample(15000);
+    NRF_POWER->USBREGSTATUS = 1;
+    expect_sample(15100);
+    assert(last_wait_ms == 100);
+    expect_sample(15600);
+    assert(reported_plugged);
 }
 static void feed(int16_t soc)
 {
@@ -375,7 +491,6 @@ static void expect_snapshot_error(int error)
 static void expect_feedback(enum led_power_state expected, bool full)
 {
     assert(led_test_power == expected);
-    assert(power_battery_device_charged() == full);
     assert(reported_charged == full);
 }
 static void set_charge_source(int source)
@@ -399,8 +514,15 @@ static void feedback_pulses(void)
     set_charge_source(2);
     for (int time = 0; time <= 5000; time += 500) tick(time);
     expect_battery_wire();
-    for (int source = 0; source < 4; ++source) {
-        int64_t origin = 6000 + source * 1000;
+#if CHARGER_STAT_EXISTS
+    {
+        unsigned before = stat_reads;
+        tick(5100);
+        assert(stat_reads == before); /* Idle battery STAT probe is throttled to 500 ms. */
+    }
+#endif
+    for (int source = 0; source < 3 + TEST_PMIC; ++source) {
+        int64_t origin = 6000 + source * 1500;
         if (source < 2) set_charge_source(source);
         if (source == 2) NRF_POWER->USBREGSTATUS = 1;
         if (source == 3) input_pmic = true;
@@ -424,6 +546,26 @@ static void feedback_presence(void)
     tick(0); expect_battery_wire();
     /* Generic STAT/CHG is valid evidence without USB or a high VIN voltage. */
     set_charge_source(0);
+#if TEST_PMIC || CHARGER_STAT_EXISTS
+    tick(500); expect_battery_wire();
+    tick(999); expect_battery_wire();
+    tick(1000); expect_feedback(LED_POWER_CHARGING, false);
+    assert(reported_plugged && status_plugged && batt_v == 186);
+    set_charge_source(1);
+    tick(1500); expect_feedback(LED_POWER_CHARGED, true);
+    assert(reported_plugged && batt == 255);
+    set_charge_source(2);
+    tick(2000); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
+    assert(reported_plugged && status_plugged);
+    tick(2499); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
+    tick(2500); expect_battery_wire();
+    set_charge_source(1);
+    tick(3000); expect_battery_wire();
+    tick(3500); expect_feedback(LED_POWER_CHARGED, true);
+    set_charge_source(2);
+    tick(4000); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
+    tick(4500); expect_battery_wire();
+#else
     tick(100); expect_battery_wire();
     tick(599); expect_battery_wire();
     tick(600); expect_feedback(LED_POWER_CHARGING, false);
@@ -442,6 +584,7 @@ static void feedback_presence(void)
     set_charge_source(2);
     tick(2000); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
     tick(2500); expect_battery_wire();
+#endif
 }
 static void feedback_partial_case(bool failed_charge, bool boot_error)
 {
@@ -655,6 +798,19 @@ static bool stat_scenario(const char *scenario)
         assert(!charging && charged && !charger_stat_sense_armed && !stat_locked);
         /* A failed ordinary sample never freezes acquisition before the
          * irreversible sleep gate (including an aborted WOM proposal). */
+    } else if (!strcmp(scenario, "stat_adaptive")) {
+        warm_up();
+        test_active = true;
+        expect_sample(9600);
+        assert(last_wait_ms == 400);
+        test_active = false;
+        expect_sample(9700);
+        assert(last_wait_ms == 300);
+        stat_mode = 0;
+        expect_sample(10000);
+        assert(last_wait_ms == 100);
+        expect_sample(10500);
+        expect_feedback(LED_POWER_CHARGING, false);
     } else if (!strcmp(scenario, "stat_owner")) {
         NRF_POWER->USBREGSTATUS = 1;
         for (int mode = 0; mode <= 2; ++mode) {
@@ -766,6 +922,81 @@ int main(int argc, char **argv)
 #if CHARGER_STAT_EXISTS
     if (stat_scenario(scenario)) return 0;
 #endif
+    if (!strcmp(scenario, "adaptive")) {
+        adaptive_cadence();
+        return 0;
+    }
+    if (!strcmp(scenario, "heater_edges")) {
+        warm_up();
+        heater_busy = true;
+        tick(9600); tick(10100);
+        assert(attempts == 22);
+        heater_busy = false;
+        tick(10200); tick(10700);
+        assert(attempts == 23);
+        raw_plug_level = 0;
+        tick(10800);
+        assert(attempts == 24 && last_wait_ms == 100);
+        raw_plug_level = 1;
+        tick(10900);
+        assert(attempts == 25);
+        return 0;
+    }
+    if (!strcmp(scenario, "adaptive_errors")) {
+        warm_up();
+        gpio_error = -EAGAIN;
+        tick(9600); tick(10099);
+        assert(attempts == 21);
+        tick(10100);
+        assert(attempts == 22);
+        gpio_error = 0;
+        tick(10200);
+        assert(attempts == 23);
+        input_soc = -EIO;
+        tick(14700); tick(15199);
+        assert(attempts == 24 && samples == 20);
+        input_soc = 5000; input_mv = 1000;
+        tick(15200);
+        assert(attempts == 25);
+        input_mv = 6100;
+        tick(15700);
+        assert(attempts == 26);
+        input_mv = 3800;
+        tick(16200); tick(16700);
+        assert(attempts == 27);
+        return 0;
+    }
+    if (!strcmp(scenario, "adaptive_jump")) {
+        warm_up();
+        input_soc = 7000;
+        tick(14000); tick(14499);
+        assert(attempts == 21 && power_battery_average_pptt() == 5000);
+        tick(14500); tick(15000);
+        assert(attempts == 23 && samples == 3 && power_battery_average_pptt() == 7000);
+        return 0;
+    }
+    if (!strcmp(scenario, "adaptive_low")) {
+        input_soc = 900;
+        warm_up();
+        tick(10000);
+        assert(attempts == 21 && led_test_low);
+        return 0;
+    }
+    if (!strcmp(scenario, "adaptive_plug")) {
+        warm_up();
+        input_charging = true;
+        tick(9600); tick(10100);
+        assert(attempts == 22 && reported_plugged);
+        input_charging = false; input_charged = true;
+        tick(10200);
+        assert(attempts == 23 && reported_charged);
+        for (int t = 10700; t <= 23200; t += 500) tick(t);
+        assert(samples == 20 && attempts == 49);
+        input_charged = false;
+        tick(23300); tick(23800);
+        assert(attempts == 51 && !reported_plugged && samples == 0);
+        return 0;
+    }
     if (!strcmp(scenario, "poweroff")) {
         sys_enter_poweroff();
         assert(physical_offs == 1 && !irq_depth);
@@ -784,19 +1015,22 @@ int main(int argc, char **argv)
         input_pmic = input_charged = true;
         tick(0); expect_feedback(LED_POWER_CHARGED, true);
         input_charging = true;
-        tick(100); expect_feedback(LED_POWER_CHARGING, false);
+        tick(100); expect_feedback(LED_POWER_CHARGED, true);
+        assert(pmic_fetches == 1 && attempts == 1); /* Throttled within 500 ms window. */
+        tick(500); expect_feedback(LED_POWER_CHARGING, false);
         assert(pmic_fetches == attempts && reported_plugged);
         input_charging = false;
-        tick(200); expect_feedback(LED_POWER_CHARGED, true);
+        tick(1000); expect_feedback(LED_POWER_CHARGED, true);
         input_soc = -EIO;
-        tick(300); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
-        assert(reported_plugged && !charger_sample_valid);
+        tick(1500); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
+        assert(reported_plugged);
         input_soc = 10000; charger_error = -EIO;
-        tick(400); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
-        assert(reported_plugged && charger_sample_valid);
+        tick(2000); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
+        assert(reported_plugged);
         charger_error = 0;
-        tick(500); expect_feedback(LED_POWER_CHARGED, true);
-        assert(pmic_fetches == attempts); /* Snapshot never fetches again. */
+        tick(2500); expect_feedback(LED_POWER_CHARGED, true);
+        assert(pmic_fetches == attempts && pmic_vbus_reads == attempts);
+        assert(pmic_status_reads == attempts - 1); /* No stale charge status on failed fetch. */
         assert(charge_reads == 0 && standby_reads == 0); /* PMIC errors never fall back to GPIO. */
         return 0;
     }
@@ -824,17 +1058,17 @@ int main(int argc, char **argv)
         input_charging = input_charged = true;
         tick(0); assert(led_test_power == LED_POWER_CHARGING);
         input_charging = false;
-        tick(100); assert(led_test_power == LED_POWER_CHARGED);
+        tick(TEST_PMIC ? 500 : 100); assert(led_test_power == LED_POWER_CHARGED);
         gpio_error = -EIO; charger_error = -EIO;
         NRF_POWER->USBREGSTATUS = 1; /* Independent evidence survives status failure. */
-        tick(200); assert(led_test_power == LED_POWER_EXTERNAL_UNKNOWN);
+        tick(TEST_PMIC ? 1000 : 200); assert(led_test_power == LED_POWER_EXTERNAL_UNKNOWN);
     } else if (!strcmp(scenario, "feedback_low")) {
         input_soc = 500;
         tick(0); assert(led_test_low && led_test_power == LED_POWER_BATTERY);
         NRF_POWER->USBREGSTATUS = 1; gpio_available = false; charger_error = -EIO;
         tick(100); assert(led_test_low && led_test_power == LED_POWER_BATTERY);
         gpio_available = true; charger_error = 0; input_charging = true;
-        tick(200); assert(led_test_low && led_test_power == LED_POWER_BATTERY);
+        tick(TEST_PMIC ? 599 : 200); assert(led_test_low && led_test_power == LED_POWER_BATTERY);
         tick(600); assert(led_test_power == LED_POWER_CHARGING);
     } else if (!strcmp(scenario, "feedback_partial") ||
                !strcmp(scenario, "feedback_partial_charge") ||
@@ -915,14 +1149,14 @@ int main(int argc, char **argv)
     } else
     if (!strcmp(scenario, "cadence")) {
         for (int t = 0; t <= 1000; t += 100) tick(t);
-        assert(attempts == (TEST_PMIC ? 11 : 3));
+        assert(attempts == 3);
         for (unsigned i = 0; i < attempts; ++i)
-            assert(attempts_at[i] == i * (TEST_PMIC ? 100 : 500));
+            assert(attempts_at[i] == i * 500);
         assert(voltage_updates == attempts);
-        assert(samples == (TEST_PMIC ? 11 : 3));
+        assert(samples == 3);
         unsigned before = attempts;
         tick(1001); tick(1010); tick(1099);
-        assert(attempts == before + (TEST_PMIC ? 3 : 0));
+        assert(attempts == before);
         assert(voltage_updates == attempts);
         assert(watchdogs == 14);
     } else if (!strcmp(scenario, "edges")) {
@@ -930,7 +1164,7 @@ int main(int argc, char **argv)
         input_charging = true; tick(200);
         input_charging = false; input_charged = true; tick(300);
         NRF_POWER->USBREGSTATUS = 1; tick(350);
-        input_pmic = true; tick(400);
+        NRF_POWER->USBREGSTATUS = 0; tick(400);
         tick(899);
         assert(attempts == 5);
         tick(900);
@@ -945,8 +1179,8 @@ int main(int argc, char **argv)
         unsigned before = attempts;
         unsigned feeds = voltage_updates;
         tick(501); tick(600); tick(999);
-        assert(attempts == before + (TEST_PMIC ? 3 : 0));
-        assert(voltage_updates == feeds + (TEST_PMIC ? 3 : 0));
+        assert(attempts == before);
+        assert(voltage_updates == feeds);
         assert(samples == 1);
         input_soc = 5200; input_mv = 3850; tick(1000);
         assert(samples == 2);
@@ -958,55 +1192,134 @@ int main(int argc, char **argv)
         feed(5400); assert(power_battery_average_pptt() == 5200);
         feed(5600); assert(power_battery_average_pptt() == 5300);
         assert(soc_updates == 0);
+    } else if (!strcmp(scenario, "runtime")) {
+        uint64_t first = UINT64_C(0x2100000042);
+        uint64_t second = UINT64_C(0x4200000021);
+        assert(power_battery_runtime_us() == 0);
+        mock_runtime_ticks = first;
+        tick(0);
+        unsigned key = irq_lock();
+        assert(power_battery_runtime_us() == first * 1000);
+        mock_runtime_ticks = second;
+        assert(power_battery_runtime_us() == first * 1000);
+        irq_unlock(key);
+        tick(1000);
+        assert(power_battery_runtime_us() == second * 1000);
+        /* Plug and unplug publish on the debounced edge, not on the 1 s cadence. */
+        NRF_POWER->USBREGSTATUS = POWER_USBREGSTATUS_VBUSDETECT_Msk;
+        tick(1100);
+        assert(power_battery_runtime_us() == second * 1000);
+        tick(1600);
+        assert(power_battery_device_plugged() && power_battery_runtime_us() == 0);
+        NRF_POWER->USBREGSTATUS = 0;
+        tick(1700);
+        assert(power_battery_runtime_us() == 0);
+        tick(2200);
+        assert(!power_battery_device_plugged() && power_battery_runtime_us() == second * 1000);
+        input_mv = 1000;
+        tick(2700);
+        assert(power_battery_runtime_us() == 0);
     } else if (!strcmp(scenario, "filter")) {
-        int fill = TEST_PMIC ? 24 : 5;
-        int step = TEST_PMIC ? 100 : 500;
+        int fill = 5;
+        int step = 500;
         for (int i = 0; i < fill - 1; ++i) tick(i * step);
         assert(soc_updates == 0);
         tick((fill - 1) * step);
         assert(soc_updates == 1);
         assert(power_battery_average_pptt() == 5000);
         if (TEST_PMIC) {
-            /* Three extremes on either side must still be removed. */
-            for (int i = 0; i < 3; ++i) feed(4100);
-            for (int i = 0; i < 3; ++i) feed(5900);
+            /* Fill the 20-sample window; two extremes on each side must be removed. */
+            for (int i = fill; i < BATTERY_SAMPLES; ++i) feed(5000);
+            for (int i = 0; i < 2; ++i) feed(4100);
+            for (int i = 0; i < 2; ++i) feed(5900);
             assert(power_battery_average_pptt() == 5000);
         }
     } else if (!strcmp(scenario, "outlier")) {
-        for (int i = 0; i < (TEST_PMIC ? 24 : 5); ++i) feed(5000);
+        for (int i = 0; i < 5; ++i) feed(5000);
         feed(5900);
         assert(power_battery_average_pptt() == 5000);
-        for (int i = 0; i < (TEST_PMIC ? 24 : 5); ++i) feed(5000);
+        for (int i = 0; i < 5; ++i) feed(5000);
         feed(4100);
         assert(power_battery_average_pptt() == 5000);
+    } else if (!strcmp(scenario, "single_spike_large")) {
+        /* Discharge to pin hysteresis at average + 100, then inject isolated >10% spikes. */
+        for (int i = 0; i < BATTERY_MIN_SAMPLES; ++i) feed(5200);
+        for (int i = 0; i < BATTERY_SAMPLES; ++i) feed(5000);
+        int16_t before_cur = power_battery_current_pptt();
+        assert(power_battery_average_pptt() == 5000);
+        feed(3500);
+        assert(samples == BATTERY_SAMPLES);
+        assert(power_battery_average_pptt() == 5000);
+        assert(power_battery_current_pptt() == before_cur);
+        for (int i = 0; i < 4; ++i) feed(5000);
+        assert(power_battery_average_pptt() == 5000);
+        assert(power_battery_current_pptt() == before_cur);
+        feed(6500);
+        assert(samples == BATTERY_SAMPLES);
+        assert(power_battery_average_pptt() == 5000);
+        assert(power_battery_current_pptt() == before_cur);
+    } else if (!strcmp(scenario, "sustained_step_large")) {
+        for (int i = 0; i < BATTERY_MIN_SAMPLES; ++i) feed(5000);
+        unsigned updates_before = soc_updates;
+        feed(7000);
+        assert(power_battery_average_pptt() == 5000);
+        feed(7000);
+        assert(samples == 2 && power_battery_average_pptt() == 7000);
+        unsigned updates_after_reset = soc_updates;
+        for (int i = 2; i < BATTERY_MIN_SAMPLES; ++i) feed(7000);
+        assert(samples == BATTERY_MIN_SAMPLES && power_battery_average_pptt() == 7000);
+        assert(soc_updates == updates_after_reset + 1 && updates_after_reset == updates_before + 1);
+    } else if (!strcmp(scenario, "opposite_spikes")) {
+        for (int i = 0; i < BATTERY_MIN_SAMPLES; ++i) feed(5000);
+        feed(6500);
+        feed(3500);
+        assert(samples >= BATTERY_MIN_SAMPLES);
+        assert(power_battery_average_pptt() == 5000);
+    } else if (!strcmp(scenario, "breathe_ripple")) {
+        /* 5 s LED_STYLE_BREATHE GPIO duty (4 s ON / 1 s OFF = 8 low / 2 high at 500 ms)
+         * repeats identically inside every 20-sample (10 s) window. */
+        for (int i = 0; i < BATTERY_SAMPLES; ++i)
+            feed((i % 10) < 8 ? 5000 : 5250);
+        int32_t settled = power_battery_average_pptt();
+        for (int i = 0; i < 20; ++i) {
+            feed((i % 10) < 8 ? 5000 : 5250);
+            assert(power_battery_average_pptt() == settled);
+        }
     } else if (!strcmp(scenario, "dock")) {
         tick(0);
         input_dock = true; tick(100);
         assert(shutdowns == 1);
-        assert(attempts == (TEST_PMIC ? 2 : 1));
+        assert(attempts == 2);
         assert(watchdogs == 2);
+    } else if (!strcmp(scenario, "sub_percent")) {
+        input_soc = 50; input_mv = 3220;
+        tick(0);
+        assert(power_battery_calibrated_pptt() == 0 && power_battery_is_low());
+        assert(batt == 0x80 && shutdowns == 0);
     } else if (!strcmp(scenario, "low")) {
         tick(0);
         input_soc = 0; input_mv = 3000; tick(500);
         assert(power_battery_average_pptt() == 0);
         assert(shutdowns == 0);
         tick(600);
-        assert(shutdowns == 1);
-        assert(attempts == (TEST_PMIC ? 3 : 2));
+        assert(shutdowns == 1 && soc_updates == 1);
+        assert(attempts == 2 && last_wait_ms == 400);
+        expect_sample(1000);
+        assert(shutdowns == 2);
     } else if (!strcmp(scenario, "debounce")) {
         tick(0);
-        input_charging = true; tick(100);
-        input_charging = false; tick(200);
-        tick(700);
+        input_charging = true; tick(TEST_PMIC ? 500 : 100);
+        input_charging = false; tick(TEST_PMIC ? 1000 : 200);
+        tick(TEST_PMIC ? 1500 : 700);
         assert(!power_battery_device_plugged());
         assert(!status_plugged);
-        input_charging = true; tick(800);
-        tick(1299); assert(!power_battery_device_plugged());
-        tick(1300); assert(power_battery_device_plugged());
+        input_charging = true; tick(TEST_PMIC ? 2000 : 800);
+        tick(TEST_PMIC ? 2499 : 1299); assert(!power_battery_device_plugged());
+        tick(TEST_PMIC ? 2500 : 1300); assert(power_battery_device_plugged());
         assert(status_plugged);
-        tick(3800); assert(samples == 0);
-        tick(4299); assert(samples == 0);
-        tick(4300); assert(samples == 1);
+        tick(TEST_PMIC ? 5000 : 3800); assert(samples == 0);
+        tick(TEST_PMIC ? 5499 : 4299); assert(samples == 0);
+        tick(TEST_PMIC ? 5500 : 4300); assert(samples == 1);
     } else if (!strcmp(scenario, "settle")) {
         tick(0);
         input_charging = true; tick(100);

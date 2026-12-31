@@ -18,18 +18,19 @@ power = (SRC / "power.c").read_text()
 filter_source = (SRC / "power_battery.c").read_text()
 battery = (SRC / "battery.c").read_text()
 system = (SRC / "system.c").read_text()
+power_request = (SRC / "power_request.h").read_text()
 connection = (ROOT / "src/connection/connection.c").read_text()
 connection_source = extract_block(connection, r"^void connection_update_battery\([^;{]*\)\s*\{")
 
 def function(source, name):
-    return extract_block(source, rf"^(?:static )?(?:int|bool|void) {re.escape(name)}\([^;\n]*\)\s*\{{")
+    return extract_block(source, rf"^(?:static )?(?:uint32_t|int|bool|void) {re.escape(name)}\([^;\n]*\)\s*\{{")
 
 feedback = "\n".join([
     function(power, "vbus_read"),
     function(power, "vin_read"),
+    function(power, "power_idle_wait_ms"),
     "#if USE_PMIC_CHARGER\n" + function(battery, "battery_sample") + "\n"
-    + function(battery, "battery_charger_state") + "\n#endif",
-    function(battery, "battery_charger_snapshot"),
+    + function(battery, "battery_charger_snapshot") + "\n#endif",
     function(system, "chg_read"),
     function(system, "stby_read"),
     "#if CHARGER_STAT_EXISTS\n" + "\n".join(function(system, name) for name in (
@@ -77,7 +78,7 @@ def board_gpio(name):
 pmic_state_start = battery.index("static bool battery_ok;")
 pmic_state_end = battery.index("static int battery_setup()", pmic_state_start)
 pmic_source = battery[pmic_state_start:pmic_state_end] + "\n" + "\n".join(
-    function(battery, name) for name in ("battery_sample", "battery_charger_state", "battery_charger_snapshot")
+    function(battery, name) for name in ("battery_sample", "battery_charger_snapshot")
 )
 # Keep the filter's real state, functions, and configuration branches.
 filter_source = re.sub(r'^#include[^\n]*\n', '', filter_source, flags=re.MULTILINE)
@@ -85,19 +86,29 @@ filter_source = re.sub(r'^#include[^\n]*\n', '', filter_source, flags=re.MULTILI
 start = power.index('\tint battery_mV =')
 end = power.index('\n#if CONFIG_SENSOR_TCAL_HEATED', start)
 locals_source = power[start:end]
-start = power.index('\t\tbool docked = dock_read();')
-end = power.index('\n\t}', power.index('(void)k_sem_take(&power_wake_sem, K_MSEC(100));', start))
+start = power.index('\t\tpower_service_requests();')
+end = power.index('\n\t}', power.index('k_sem_take(&power_wake_sem,', start))
+private_off = "\n".join(
+    extract_block(power_request, rf"^(?:enum|struct) {name} \{{", semicolon=True)
+    for name in ("sys_power_request", "power_request_state", "power_ota_reboot_state", "power_request_mailbox")
+)
+private_off += "\nstatic struct power_request_mailbox power_requests;\n"
+for name in ("power_request_begin", "power_request_finish", "power_request_finish_private"):
+    private_off += "\n" + extract_block(
+        power_request, rf"^static inline (?:enum sys_power_request|void) {name}\([^;{{]*\)\s*\{{")
+private_off += "\n" + function(power, "sys_battery_dock_system_off")
+private_off += "\n" + function(power, "power_service_requests")
 iteration = 'static void power_iteration(void) {\n' + power[start:end] + '\n}'
 main_source = (ROOT / "src/main.c").read_text()
-boot_start = main_source.index("\n#if USER_SHUTDOWN_ENABLED\n")
-boot_end = main_source.index("\n\tif (!booting_from_shutdown)", boot_start)
+boot_start = main_source.rindex("\n#if USER_SHUTDOWN_ENABLED\n")
+boot_end = main_source.index("\n\tsys_reset_mode(reset_mode);", boot_start)
 boot_policy = "static void boot_shutdown_check(void) {\n" + main_source[boot_start:boot_end] + "\n}"
 
 with tempfile.TemporaryDirectory(prefix='tracker-battery-sampling-') as directory:
     temporary = Path(directory)
     (temporary / 'production.inc').write_text(
         filter_source + '\n' + feedback + '\n' + connection_source + '\n'
-        + locals_source + '\n' + iteration + '\n' + boot_policy)
+        + locals_source + '\n' + private_off + '\n' + iteration + '\n' + boot_policy)
     for name, pmic, board, heater, chg_only, no_gpio in (
         ("gpio", 0, None, 0, 0, 0),
         ("pmic", 1, None, 0, 0, 0),
@@ -117,20 +128,24 @@ with tempfile.TemporaryDirectory(prefix='tracker-battery-sampling-') as director
             '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
             '-Wno-unused-function',  # Capability variants omit some hardware leaves.
             '-g', '-O1', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-            '-fno-pie', '-no-pie', f'-DTEST_PMIC={pmic}', f'-DTEST_BOARD_GPIO={int(board is not None)}',
+            '-fno-pie', '-no-pie',
+            '-DCONFIG_CONNECTION_RAW_COLLECTION=1', '-DCONFIG_SENSOR_USE_MAGNETOMETER=1',
+            f'-DTEST_PMIC={pmic}', f'-DTEST_BOARD_GPIO={int(board is not None)}',
             f'-DTEST_HEATER={heater}', f'-DTEST_CHG_ONLY={chg_only}',
             f'-DTEST_NO_GPIO={no_gpio}', f'-I{temporary}',
             str(HERE / 'test.c'), '-o', str(binary)]
         subprocess.run(compile_command, check=True)
-        scenarios = ['cadence', 'filter', 'warmup', 'outlier', 'failure', 'dock', 'low', 'debounce',
+        scenarios = ['cadence', 'filter', 'warmup', 'runtime',
+                     'outlier', 'single_spike_large', 'sustained_step_large',
+                     'opposite_spikes', 'failure', 'dock', 'low', 'sub_percent', 'debounce',
                      'feedback_unknown', 'feedback_charge', 'feedback_low']
         scenarios += ['feedback_pulses', 'feedback_presence', 'poweroff']
         if pmic:
             scenarios += ['feedback_pmic_freshness']
         if not pmic:
-            scenarios += ['edges', 'settle', 'feedback_partial', 'feedback_partial_charge',
-                          'feedback_partial_boot_chg', 'feedback_partial_boot_stby',
-                          'feedback_partial_edges']
+            scenarios += ['breathe_ripple', 'edges', 'settle', 'feedback_partial',
+                          'feedback_partial_charge', 'feedback_partial_boot_chg',
+                          'feedback_partial_boot_stby', 'feedback_partial_edges']
         if board:
             scenarios = ['feedback_chg_only'] if chg_only else [
                 'feedback_board', 'feedback_board_errors', 'feedback_board_initfail',
@@ -144,7 +159,12 @@ with tempfile.TemporaryDirectory(prefix='tracker-battery-sampling-') as director
                 'stat_wake_low', 'stat_wake_high', 'stat_wake_hiz', 'stat_wake_dock',
                 'stat_wake_ignore', 'stat_wake_error', 'stat_wake_bias_error', 'stat_boot',
             ]
-            scenarios += ['stat_pulses', 'stat_presence']
+            scenarios += ['stat_pulses', 'stat_presence', 'stat_adaptive']
+        scenarios += ['adaptive']
+        if heater:
+            scenarios += ['heater_edges']
+        if name == 'gpio':
+            scenarios += ['adaptive_errors', 'adaptive_jump', 'adaptive_low', 'adaptive_plug']
         for scenario in scenarios:
             subprocess.run([str(binary), scenario], check=True)
     (temporary / 'pmic-production.inc').write_text(pmic_source)
@@ -154,5 +174,5 @@ with tempfile.TemporaryDirectory(prefix='tracker-battery-sampling-') as director
         '-g', '-O1', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
         '-fno-pie', '-no-pie', f'-I{temporary}',
         str(HERE / 'test_pmic_snapshot.c'), '-o', str(binary)], check=True)
-    for scenario in ('charging', 'full', 'unknown', 'readfail', 'freshness'):
+    for scenario in ('charging', 'full', 'unknown', 'readfail'):
         subprocess.run([str(binary), scenario], check=True)

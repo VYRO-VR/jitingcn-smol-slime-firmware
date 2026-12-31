@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 static struct retained_data storage;
-struct retained_data *retained = &storage;
+struct retained_data *const retained = &storage;
 static int64_t now_ms = 10000;
 static struct sensor_temperature_observation sample = {25.0f, 25.0f, 10000, 1};
 static bool external_power = true, power_ready = true, hw_available = true;
@@ -16,12 +16,15 @@ static int64_t accel_age;
 static float accel[3] = {0, 0, 1};
 static float gyro_odr = 1000.0f;
 static int sample_error, arm_error, write_error, off_error;
+static bool off_error_once;
 static unsigned gate_depth, model_depth, storage_depth;
 static bool imu_reserved, reset_requested;
 static uint32_t model_generation = 17, armed_epoch;
 static uint16_t output_duty;
 static int64_t lease_deadline;
 static unsigned writes, arms, offs, feeds, resets, partial_finishes, refreshes, dirty_marks, scheduled;
+static bool storage_busy;
+static unsigned storage_tries;
 static void (*on_storage_begin)(void);
 static bool expect_publication;
 static float publication_tolerance;
@@ -182,8 +185,10 @@ int heater_hw_force_off(void)
 {
 	assert(gate_depth == 1 && !model_depth);
 	offs++;
-	if (!off_error) output_duty = 0;
-	return off_error;
+	int err = off_error;
+	if (off_error_once) off_error = 0;
+	if (!err) output_duty = 0;
+	return err;
 }
 
 void heater_hw_get_status(struct heater_hw_status *out)
@@ -211,6 +216,21 @@ bool sensor_calibration_maintenance_active_locked(void)
 	assert(gate_depth);
 	return maintenance_active;
 }
+
+int sensor_calibration_maintenance_begin(void)
+{
+	if (maintenance_active || sensor_tcal_heated_busy()) return -EBUSY;
+	maintenance_active = true;
+	return 0;
+}
+
+void sensor_calibration_maintenance_end(void)
+{
+	assert(maintenance_active);
+	maintenance_active = false;
+}
+
+void sys_cancel_WOM(void) {}
 
 void sensor_calibration_heated_release_locked(void)
 {
@@ -293,6 +313,14 @@ void sys_warm_transaction_begin(void)
 		hook();
 	}
 	storage_depth++;
+}
+bool sys_warm_transaction_try_begin(void)
+{
+	assert(!gate_depth && !model_depth && !storage_depth);
+	storage_tries++;
+	if (storage_busy) return false;
+	sys_warm_transaction_begin();
+	return true;
 }
 void sys_warm_transaction_mark(uint16_t id, const void *data, size_t size)
 {
@@ -415,15 +443,13 @@ static void published(void)
 	assert(heat.applied && (heat.reason == TCAL_HEATED_STOP_COMPLETE ||
 	                       heat.reason == TCAL_HEATED_STOP_USER));
 	assert(!sensor_tcal_heated_busy() && !imu_reserved && !output_duty);
-	assert(refreshes == 1 && dirty_marks == 4 && scheduled == 1);
+	assert(refreshes == 1 && dirty_marks == 3 && scheduled == 1);
 	assert(model_generation == heat.base_generation + 1);
 	assert(!memcmp(retained->tempCalPoints, expected_points, sizeof(expected_points)));
 	unsigned count = 0;
 	for (int i = 0; i < TCAL_BUFFER_SIZE; i++) count += expected_points[i].temp != 0.0f;
-	assert(retained->tempCalState.count == count && retained->tempCalState.valid);
+	assert(retained->tempCalState.count == count && !retained->tempCalState.valid);
 	assert(retained->tempCalState.degree == 0);
-	for (unsigned i = 0; i < sizeof(retained->tempCalCoeffs) / sizeof(float); i++)
-		near(((float *)retained->tempCalCoeffs)[i], 0);
 	sensor_tcal_heated_finalize();
 	assert(refreshes == 1 && scheduled == 1);
 }
@@ -826,7 +852,6 @@ int main(int argc, char **argv)
 	retained->tempCalState.count = 2;
 	retained->tempCalState.valid = true;
 	retained->tempCalState.degree = 3;
-	retained->tempCalCoeffs[0][0] = 7;
 	memcpy(old_points, retained->tempCalPoints, sizeof(old_points));
 	const char *which = argv[1];
 	if (!strncmp(which, "robust_heated_", sizeof("robust_heated_") - 1)) {
@@ -837,15 +862,15 @@ int main(int argc, char **argv)
 		admission();
 	} else if (!strcmp(which, "imu_exclusion")) {
 		start();
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
 		assert(sensor_calibration_reset_imu() == -EBUSY);
 		assert(sensor_calibration_reset_accel() == -EBUSY);
 		assert(sensor_calibration_commit_accel(retained->accBAinv, 0, (struct led_token){0}, false, 0) == -EBUSY);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
 		stop_hook();
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == 0);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == 0);
 	} else if (!strcmp(which, "pending_candidate")) {
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == 0);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == 0);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
 		assert(!arms && !sensor_tcal_heated_busy());
 		assert(sensor_calibration_apply_pending() == SENSOR_CALIBRATION_BIAS_CHANGED);
@@ -858,7 +883,7 @@ int main(int argc, char **argv)
 		sensor_calibration_clear_begin();
 		stopped(TCAL_HEATED_STOP_SENSOR_STOP);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
 		sensor_tcal_heated_set_ready(true);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
 		sensor_calibration_clear_end();
@@ -1123,12 +1148,14 @@ int main(int argc, char **argv)
 		tick(true);
 		assert(output_duty > 0);
 		unsigned before = resets;
+		unsigned before_off = offs;
 		stop_hook();
+		assert(offs == before_off + 1);
 		assert(!output_duty && heat.state == HEAT_FINALIZING && !heat.applied);
 		assert(heat.reason == TCAL_HEATED_STOP_USER && imu_reserved);
 		assert(reset_requested && resets == before && !partial_finishes);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
 		/* Owner may consume the reset without changing the frozen stage. */
 		assert(sensor_tcal_heated_feed(bias, 44));
 		unchanged();
@@ -1299,17 +1326,22 @@ int main(int argc, char **argv)
 		tick(true);
 		assert(output_duty > 0);
 		off_error = -EIO;
+		off_error_once = true;
+		unsigned before_off = offs;
 		assert(sensor_tcal_heated_stop() == -EIO);
+		assert(offs == before_off + 1);
 		assert(heat.state == HEAT_OFF_FAILED && !heat.sampling && !heat.applied);
 		assert(sensor_tcal_heated_busy() && imu_reserved && output_duty > 0);
 		assert(sensor_tcal_heated_start(44) == -EBUSY);
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == -EBUSY);
 		sensor_tcal_heated_finalize();
 		unchanged();
 		off_error = 0;
+		before_off = offs;
 		stop_hook();
+		assert(offs == before_off + 1);
 		stopped(TCAL_HEATED_STOP_USER);
-		assert(sensor_calibration_commit_bias(zero, bias, true, 0, (struct led_token){0}, 0, 0) == 0);
+		assert(sensor_calibration_commit_bias(bias, true, 0, (struct led_token){0}, 0, 0) == 0);
 	} else if (!strcmp(which, "accum_minimum")) {
 		resting();
 		feed_samples(1999, bias, 25);
@@ -1399,6 +1431,69 @@ int main(int argc, char **argv)
 		for (int i = 1; i <= 150 && sensor_tcal_heated_busy(); i++)
 			new_sample(20, 25.0f + i * 0.020f * 0.30f, 25.0f, true);
 		stopped(TCAL_HEATED_STOP_RISE_FAST);
+	} else if (!strncmp(which, "ordinary_pending", strlen("ordinary_pending"))) {
+		production_tcal_accum_apply_reset();
+		atomic_set(&tcal_auto_calibration_enabled, true);
+		for (unsigned i = 0; i < 2000; ++i) {
+			now_ms++;
+			sensor_tcal_feed_continuous_sample(bias, 26);
+		}
+		storage_busy = true;
+		unsigned before_refresh = refreshes, before_marks = dirty_marks;
+		tcal_accum_flush(false);
+		assert(tcal_pending_point.valid && !tcal_accum.active);
+		float saved_bias[3];
+		memcpy(saved_bias, tcal_pending_point.bias, sizeof(saved_bias));
+		float saved_temperature = tcal_pending_point.temperature;
+		uint32_t saved_generation = tcal_pending_point.reset_generation;
+		for (unsigned i = 0; i < 10000; ++i) {
+			now_ms++;
+			sensor_tcal_feed_continuous_sample(zero, 35);
+			sensor_tcal_continuous_motion_detected();
+		}
+		assert(storage_tries >= 20001 && !tcal_accum.active);
+		assert(tcal_accum.sample_count == 0 && tcal_accum.observed_count == 0);
+		assert(tcal_pending_point.valid && !memcmp(saved_bias, tcal_pending_point.bias, sizeof(saved_bias)));
+		assert(tcal_pending_point.temperature == saved_temperature &&
+		       tcal_pending_point.reset_generation == saved_generation);
+		assert(refreshes == before_refresh && dirty_marks == before_marks);
+		unchanged();
+		bool cancelled = false;
+		if (!strcmp(which, "ordinary_pending_reset")) {
+			reset_hook();
+			production_tcal_accum_apply_reset();
+			cancelled = true;
+		} else if (!strcmp(which, "ordinary_pending_autooff")) {
+			assert(sensor_tcal_set_auto_calibration(false) == 0);
+			cancelled = true;
+		} else if (!strcmp(which, "ordinary_pending_maintenance")) {
+			maintenance_active = true;
+			cancelled = true;
+		} else if (!strcmp(which, "ordinary_pending_heated")) {
+			sample.sampled_at_ms = now_ms;
+			assert(sensor_tcal_heated_start(44) == 0);
+			stop_hook();
+			cancelled = true;
+		}
+		storage_busy = false;
+		if (cancelled) {
+			sensor_tcal_continuous_motion_detected();
+			assert(!tcal_pending_point.valid);
+			unchanged();
+		} else {
+			memcpy(expected_points, retained->tempCalPoints, sizeof(expected_points));
+			expected_points[TEMP_TO_IDX(saved_temperature)].temp = saved_temperature;
+			memcpy(expected_points[TEMP_TO_IDX(saved_temperature)].bias, saved_bias, sizeof(saved_bias));
+			expect_publication = true;
+			if (!strcmp(which, "ordinary_pending_motion"))
+				sensor_tcal_continuous_motion_detected();
+			else
+				sensor_tcal_feed_continuous_sample(zero, 35);
+			assert(!tcal_pending_point.valid && refreshes == before_refresh + 1);
+			assert(dirty_marks == before_marks + 3 && expected_model_matches());
+			sensor_tcal_continuous_motion_detected();
+			assert(refreshes == before_refresh + 1 && dirty_marks == before_marks + 3);
+		}
 	} else if (!strcmp(which, "ordinary_start_stop") || !strcmp(which, "ordinary_reset") ||
 		   !strcmp(which, "ordinary_maintenance")) {
 		/* An ordinary bucket starts outside a heated session, then its storage
@@ -1545,7 +1640,7 @@ int main(int argc, char **argv)
 		unchanged();
 		now_ms++;
 		tcal_accum_feed(bias, 25.51f, false);
-		assert(refreshes == 1 && scheduled == 1 && dirty_marks == 4);
+		assert(refreshes == 1 && scheduled == 1 && dirty_marks == 3);
 		assert(retained->tempCalState.count == 2 && !tcal_accum.active);
 		for (unsigned axis = 0; axis < 3; axis++)
 			near(retained->tempCalPoints[TEMP_TO_IDX(25)].bias[axis],
@@ -1560,7 +1655,9 @@ int main(int argc, char **argv)
 			sample.sampled_at_ms = now_ms;
 			assert(sensor_tcal_heated_start(44) == 0);
 		} else resting();
+		unsigned before_off = offs;
 		stop_hook();
+		assert(offs == before_off + 1);
 		sensor_tcal_heated_finalize();
 		stopped(TCAL_HEATED_STOP_USER);
 		assert(!partial_finishes);
@@ -1617,16 +1714,16 @@ int main(int argc, char **argv)
 		led_results[LED_PARTIAL] = 0;
 		led_results[LED_SUCCESS] = 0;
 		/* A receipt for another transaction cannot complete this session. */
-		sensor_tcal_feedback_persisted(warm_armed + 1, 0b1111, 0);
+		sensor_tcal_feedback_persisted(warm_armed + 1, 0b111, 0);
 		assert(heat.warm_pending && led_results[LED_PARTIAL] == 0 && led_results[LED_SUCCESS] == 0);
-		/* The three model writes cannot complete without gyroTemp. */
-		sensor_tcal_feedback_persisted(warm_armed, 0b111, 0);
+		/* State and points cannot complete the transaction without gyroTemp. */
+		sensor_tcal_feedback_persisted(warm_armed, 0b011, 0);
 		assert(heat.warm_pending && led_results[LED_PARTIAL] == 0 && led_results[LED_SUCCESS] == 0);
-		/* The fourth receipt completes exactly once as PARTIAL. */
-		sensor_tcal_feedback_persisted(warm_armed, 0b1000, 0);
+		/* The final receipt completes exactly once as PARTIAL. */
+		sensor_tcal_feedback_persisted(warm_armed, 0b100, 0);
 		assert(!heat.warm_pending && heat.feedback.session == 0);
 		assert(led_results[LED_PARTIAL] == 1 && led_results[LED_SUCCESS] == 0);
-		sensor_tcal_feedback_persisted(warm_armed, 0b1111, 0);
+		sensor_tcal_feedback_persisted(warm_armed, 0b111, 0);
 		assert(led_results[LED_PARTIAL] == 1);
 		assert(led_states[LED_HEATED_ACTIVE] > 0 && led_operations >= 2);
 		assert(led_faults == 1 && !led_fault_safety);
@@ -1652,6 +1749,75 @@ int main(int argc, char **argv)
 		sensor_tcal_heated_finalize();
 		assert(!heat.applied && !sensor_tcal_heated_busy() && !imu_reserved && !output_duty);
 		unchanged();
+	} else if (!strcmp(which, "empty_poll_hold")) {
+		/* Fresh empty poll (SENSOR_REST_HELD) must not cross RESUME_STABLE_MS
+		 * into sampling, nor wipe active sampling. */
+		start();
+		assert(!heat.sampling && heat.rest_since >= 0);
+		for (int i = 0; i <= CONFIG_SENSOR_TCAL_HEATED_RESUME_STABLE_MS / 1000; i++) {
+			now_ms += 1000;
+			sample = (struct sensor_temperature_observation){sample.raw_c, sample.filtered_c, now_ms, sample.sequence + 1};
+			sensor_tcal_heated_update_state(SENSOR_REST_HELD);
+			assert(heat.state == HEAT_RUNNING && !heat.sampling && heat.rest_since >= 0);
+		}
+		/* Observed resting frame now legitimately enters sampling. */
+		now_ms += 1000;
+		sample = (struct sensor_temperature_observation){sample.raw_c, sample.filtered_c, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_update_state(SENSOR_REST_OBSERVED);
+		assert(heat.state == HEAT_RUNNING && heat.sampling);
+		/* Subsequent fresh empty poll preserves sampling without resetting accum. */
+		unsigned resets_before = resets;
+		now_ms += 1000;
+		sample = (struct sensor_temperature_observation){sample.raw_c, sample.filtered_c, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_update_state(SENSOR_REST_HELD);
+		assert(heat.state == HEAT_RUNNING && heat.sampling && resets == resets_before);
+		/* Non-held motion/expiry clears sampling and resets accum. */
+		now_ms += 1000;
+		sample = (struct sensor_temperature_observation){sample.raw_c, sample.filtered_c, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_update_state(SENSOR_REST_INACTIVE);
+		assert(heat.state == HEAT_RUNNING && !heat.sampling && resets > resets_before);
+	} else if (!strcmp(which, "pre_publish_safety")) {
+		/* Pre-publish safety check must neither consume heat.sequence nor grant
+		 * rest eligibility, while still cutting duty on rise_limited and stopping
+		 * immediately on overtemp. */
+		start();
+		for (int i = 0; i < CONFIG_SENSOR_TCAL_HEATED_RESUME_STABLE_MS / 1000; i++) {
+			now_ms += 1000;
+			sample = (struct sensor_temperature_observation){25.0f, 25.0f, now_ms, sample.sequence + 1};
+			sensor_tcal_heated_update_state(SENSOR_REST_HELD);
+		}
+		uint32_t seq_before = heat.sequence;
+		now_ms += 1000;
+		sample = (struct sensor_temperature_observation){25.0f, 25.0f, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_check_safety();
+		assert(heat.state == HEAT_RUNNING && !heat.sampling && heat.sequence == seq_before);
+		/* Enter sampling and build positive heater duty. */
+		now_ms += 20;
+		sample = (struct sensor_temperature_observation){25.0f, 24.5f, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_update_state(SENSOR_REST_OBSERVED);
+		assert(heat.sampling && output_duty > 0);
+		seq_before = heat.sequence;
+		/* Fast rise triggers rise_limited inside check_safety(), immediately
+		 * dropping duty and clamping integral without consuming heat.sequence. */
+		int64_t began = now_ms;
+		while (now_ms - began < 2000) {
+			now_ms += 20;
+			float raw = 25.0f + (now_ms - began) * 0.00030f;
+			sample = (struct sensor_temperature_observation){raw, 24.5f, now_ms, sample.sequence + 1};
+			sensor_tcal_heated_check_safety();
+			if (now_ms - began == 1000) {
+				/* Keep hardware lease fresh across the 2s rise observation window. */
+				sensor_tcal_heated_update_state(SENSOR_REST_HELD);
+				seq_before = heat.sequence;
+			}
+		}
+		assert(heat.state == HEAT_RUNNING && heat.rise_limited && !heat.sampling);
+		assert(output_duty == 0 && heat.integral <= -150 && heat.sequence == seq_before);
+		/* Hard overtemp still stops immediately in check_safety(). */
+		now_ms += 20;
+		sample = (struct sensor_temperature_observation){46.0f, 24.5f, now_ms, sample.sequence + 1};
+		sensor_tcal_heated_check_safety();
+		stopped(TCAL_HEATED_STOP_OVERTEMP);
 	} else {
 		assert(!"unknown scenario");
 	}

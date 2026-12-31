@@ -12,6 +12,9 @@
 #include <stdint.h>
 
 #if CONFIG_SENSOR_USE_TCAL
+_Static_assert(CONFIG_SENSOR_POLY_TEMP_MAX > CONFIG_SENSOR_POLY_TEMP_MIN,
+	       "Temperature calibration maximum must exceed minimum");
+
 // A single point in temperature calibration data
 struct TempCalPoint {
 	float temp;    // The temperature for this point
@@ -19,11 +22,21 @@ struct TempCalPoint {
 };
 #endif
 
+/* The main block and watchdog tail each carry the build timestamp. The
+ * watchdog can survive a dirty main CRC; NVS restores the main block. */
 struct retained_data {
 	/* The build version of the firmware that last updated the
 	 * retained data.
 	 */
 	uint32_t build_timestamp;
+
+	/* Battery statistics.  Tracking for discharge curve only begins
+	 * after ~3% discharged.  If battery_pptt has changed significantly
+	 * compared to min_battery_pptt since the last update,
+	 * the statistics are cleared and may be saved to NVS.
+	 */
+	int16_t max_battery_pptt;
+	int16_t min_battery_pptt;
 
 	/* The uptime from the current session the last time the
 	 * retained data was updated.
@@ -35,45 +48,37 @@ struct retained_data {
 	 */
 	uint64_t uptime_sum;
 
-	/* Battery statistics.  Tracking for discharge curve only begins
-	 * after ~3% discharged.  If battery_pptt has changed significantly
-	 * compared to min_battery_pptt since the last update,
-	 * the statistics are cleared and may be saved to NVS.
-	 */
-	int16_t max_battery_pptt;
-	int16_t min_battery_pptt;
-
 	/* Battery uptime from last retained update */
 	uint64_t battery_uptime_latest;
 
 	/* Cumulative runtime */
 	uint64_t battery_runtime_sum;
 
-	/* Last interval stored in NVS */
-	int16_t battery_pptt_saved;
+	/* Interval start; UINT64_MAX runtime means the crossing was missed. */
 	uint64_t battery_runtime_saved;
+	/* Completed 5% runtime awaiting an NVS retry. */
+	uint64_t battery_interval_pending_runtime;
 
+	int16_t battery_pptt_saved;
 	/* Calibrated discharge curve */
 	int16_t battery_pptt_curve[18];
 
-	uint8_t reboot_counter;
-	uint8_t paired_addr[8];
+	uint16_t imu_addr;
+	uint16_t mag_addr;
 
-	uint8_t sensor_data[128];
-
-	float accelBias[3];
 	float gyroBias[3];
-	float magBias[3];
 	float magBAinv[4][3];
 	float accBAinv[4][3];
 	float gyroSensScale[3]; // Gyro sensitivity
 
-
+	uint8_t reboot_counter;
+	uint8_t paired_addr[8];
 	uint8_t fusion_id; // fusion_data_stored
-	uint8_t fusion_data[784];
-
-	uint16_t imu_addr;
-	uint16_t mag_addr;
+#if CONFIG_SENSOR_USE_VQF
+	uint8_t fusion_data[904];
+#else
+	uint8_t fusion_data[840]; // Other fusion implementations
+#endif
 
 	uint8_t imu_reg;
 	uint8_t mag_reg;
@@ -95,15 +100,13 @@ struct retained_data {
 	} onlineMagState;
 
 #if CONFIG_SENSOR_USE_TCAL
-	bool tcal_enabled; // Temperature calibration compensation enabled
 	float gyroTemp;
 
 	#define TCAL_BUFFER_SIZE                                                                                               \
 		(int)((CONFIG_SENSOR_POLY_TEMP_MAX - CONFIG_SENSOR_POLY_TEMP_MIN) * CONFIG_SENSOR_POLY_STEPS_PER_DEGREE)
 		struct TempCalPoint tempCalPoints[TCAL_BUFFER_SIZE];
-	float tempCalCoeffs[3][CONFIG_SENSOR_POLY_DEGREE + 1];
-	float tempCalCorrectionOffset[3];
 
+	/* NVS key 35 still carries these legacy polynomial fields. */
 	struct {
 		uint16_t count;
 		bool valid;
@@ -112,12 +115,13 @@ struct retained_data {
 
 	// Boot calibration state (runtime only, persists in WoM but resets on full reboot)
 	struct {
+		float doffset[3];          // Calculated D_offset (runtime only)
 		bool enabled;              // Feature enabled
 		bool completed;            // Completed for this boot
 		uint8_t attempt_count;     // Number of attempts
-		float doffset[3];          // Calculated D_offset (runtime only)
 		bool doffset_valid;        // D_offset is valid
 	} bootCalState;
+	bool tcal_enabled; // Temperature calibration compensation enabled
 #endif
 
 	/* CRC used to validate the retained data.  This must be
@@ -136,14 +140,14 @@ struct retained_data {
 	struct {
 		uint8_t reset_count;           // WDT consecutive reset count
 		uint8_t last_failed_channel;   // Last channel that failed to feed
+		uint8_t fault_pending;         // Unreported timeout callback
 		uint32_t last_reset_uptime;    // System uptime at last WDT reset (ms)
 		uint32_t total_wdt_resets;     // Cumulative WDT reset count (for debugging)
-		uint32_t magic;                // Magic number to validate watchdog state
+		uint32_t build_timestamp;      // Independent of the main CRC
 	} watchdog_state;
 };
 
-/* Magic number to validate watchdog state */
-#define WATCHDOG_STATE_MAGIC 0x57445447  /* "WDTG" in ASCII */
+#define WATCHDOG_CHANNEL_UNKNOWN UINT8_MAX
 
 /* Up to 4 KB of retained data allowed right now.
  */
@@ -152,7 +156,7 @@ struct retained_data {
 /* For simplicity in the sample just allow anybody to see and
  * manipulate the retained state.
  */
-extern struct retained_data *retained;
+extern struct retained_data *const retained;
 
 /* Check whether the retained data is valid, and if not reset it.
  *
@@ -160,6 +164,11 @@ extern struct retained_data *retained;
  * from previous sessions.
  */
 bool retained_validate(void);
+
+/* Reset retained data to the same defaults used for invalid retained state.
+ * The current uptime becomes the start of the new accounting interval.
+ */
+void retained_reset(void);
 
 /* Update any generic retained state and recalculate its checksum so
  * subsequent boots can verify the retained state.

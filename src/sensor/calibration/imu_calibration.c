@@ -21,7 +21,7 @@
 LOG_MODULE_REGISTER(imu_calibration, LOG_LEVEL_INF);
 
 static struct k_spinlock coefficient_lock;
-K_MUTEX_DEFINE(persistence_lock);
+static K_MUTEX_DEFINE(persistence_lock);
 static sensor_imu_calibration_t applied;
 static bool loaded;
 static bool closing;
@@ -34,22 +34,24 @@ static bool clear_event_pending;
 static bool heated_reserved;
 #endif
 
+enum calibration_write {
+	CAL_RETAIN_ONLY,
+	CAL_WRITE_GYRO,
+	CAL_WRITE_ACCEL,
+};
+
 /* One complete transaction: first accepted candidate cannot be overwritten.
  * No wait for the sensor thread (calibration can temporarily suspend it). */
 static struct {
 	sensor_imu_calibration_t coefficients;
-	enum sensor_calibration_effect effect;
-	uint16_t operation_id;
-	bool bias;
-	bool matrix;
-	bool persist_gyro;
-	bool clear_boot_offset;
-	bool persist;
-	bool fusion_changed;
 	struct led_token feedback;
-	bool partial;
 	int storage_error;
 	uint32_t generation;
+	enum sensor_calibration_effect effect;
+	enum calibration_write write;
+	uint16_t operation_id;
+	bool persist;
+	bool partial;
 } pending;
 /* Persistence can finish while the sensor is still applying fusion. Admission
  * historically reopens at that point; retain the old receipt independently so
@@ -65,7 +67,7 @@ static struct {
 static void feedback_complete_locked(void)
 {
 	if (pending.feedback.session && pending.effect == SENSOR_CALIBRATION_UNCHANGED &&
-	    !pending.persist && !fusion_stale) {
+	    !fusion_stale) {
 		struct led_token token = pending.feedback;
 		pending.feedback = (struct led_token){0};
 		sensor_calibration_result(token, pending.storage_error < 0 ? LED_APPLIED_NOT_SAVED :
@@ -135,21 +137,16 @@ void sensor_calibration_imu_load(void)
 	}
 	k_spin_unlock(&coefficient_lock, key);
 	sensor_imu_calibration_t initial;
-	memcpy(initial.accel_bias, retained->accelBias, sizeof(initial.accel_bias));
 	memcpy(initial.gyro_bias, retained->gyroBias, sizeof(initial.gyro_bias));
 	memcpy(initial.accel_matrix, retained->accBAinv, sizeof(initial.accel_matrix));
 	float zero[3] = {0};
-	bool heal_bias = !v_finite(initial.accel_bias, 3) || !v_finite(initial.gyro_bias, 3)
-		|| !v_epsilon(initial.accel_bias, zero, 0.5f)
-		|| !v_epsilon(initial.gyro_bias, zero, 50.0f);
-	if (heal_bias) {
-		memset(initial.accel_bias, 0, sizeof(initial.accel_bias));
+	bool heal_gyro_bias = !v_finite(initial.gyro_bias, 3) || !v_epsilon(initial.gyro_bias, zero, 50.0f);
+	if (heal_gyro_bias) {
 		memset(initial.gyro_bias, 0, sizeof(initial.gyro_bias));
-		sys_write(MAIN_ACCEL_BIAS_ID, &retained->accelBias, initial.accel_bias, sizeof(initial.accel_bias));
 		sys_write(MAIN_GYRO_BIAS_ID, &retained->gyroBias, initial.gyro_bias, sizeof(initial.gyro_bias));
 	}
 #if CONFIG_SENSOR_USE_TCAL
-	if (heal_bias) {
+	if (heal_gyro_bias) {
 		retained->bootCalState.doffset_valid = false;
 		memset(retained->bootCalState.doffset, 0, sizeof(retained->bootCalState.doffset));
 	}
@@ -159,7 +156,7 @@ void sensor_calibration_imu_load(void)
 		sensor_calibration_identity_accel(initial.accel_matrix);
 		sys_write(MAIN_ACC_6_BIAS_ID, &retained->accBAinv, initial.accel_matrix, sizeof(initial.accel_matrix));
 	}
-	if (heal_bias || heal_matrix) {
+	if (heal_gyro_bias || heal_matrix) {
 		retained_update();
 		LOG_WRN("Invalid stored IMU calibration cleared before sampling");
 	}
@@ -207,7 +204,7 @@ static int reserve_candidate(void)
 	if (!loaded || !consumer_ready) {
 		return -EAGAIN;
 	}
-	return clearing || pending.effect != SENSOR_CALIBRATION_UNCHANGED || pending.persist ? -EBUSY : 0;
+	return clearing || pending.effect != SENSOR_CALIBRATION_UNCHANGED ? -EBUSY : 0;
 }
 
 #if CONFIG_SENSOR_TCAL_HEATED
@@ -230,12 +227,11 @@ void sensor_calibration_imu_release_heated(void)
 }
 #endif
 
-static int submit_bias(const float a_bias[3], const float g_bias[3], bool persist_gyro, bool reset,
+static int submit_bias(const float g_bias[3], bool persist_gyro, bool reset,
 		       uint16_t operation_id, struct led_token feedback, int prior_error, uint32_t generation)
 {
 	float zero[3] = {0};
-	if (!a_bias || !g_bias || !v_finite(a_bias, 3) || !v_finite(g_bias, 3)
-	    || !v_epsilon(a_bias, zero, 0.5f) || !v_epsilon(g_bias, zero, 50.0f)) {
+	if (!g_bias || !v_finite(g_bias, 3) || !v_epsilon(g_bias, zero, 50.0f)) {
 		return -EINVAL;
 	}
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
@@ -245,12 +241,8 @@ static int submit_bias(const float a_bias[3], const float g_bias[3], bool persis
 			sensor_calibration_invalidate_kind(CAL_REQUEST_IMU);
 		}
 		pending.coefficients = applied;
-		memcpy(pending.coefficients.accel_bias, a_bias, sizeof(applied.accel_bias));
 		memcpy(pending.coefficients.gyro_bias, g_bias, sizeof(applied.gyro_bias));
-		pending.bias = true;
-		pending.matrix = false;
-		pending.persist_gyro = persist_gyro;
-		pending.clear_boot_offset = true;
+		pending.write = persist_gyro ? CAL_WRITE_GYRO : CAL_RETAIN_ONLY;
 		pending.effect = reset ? SENSOR_CALIBRATION_FRAME_CHANGED : SENSOR_CALIBRATION_BIAS_CHANGED;
 		pending.operation_id = operation_id;
 		pending.feedback = reset ? led_begin(LED_OWNER_IMU, led_request_id()) : feedback;
@@ -266,10 +258,10 @@ static int submit_bias(const float a_bias[3], const float g_bias[3], bool persis
 	return err;
 }
 
-int sensor_calibration_commit_bias(const float a_bias[3], const float g_bias[3], bool persist_gyro,
+int sensor_calibration_commit_bias(const float g_bias[3], bool persist_gyro,
 				   uint16_t operation_id, struct led_token feedback, int prior_error, uint32_t generation)
 {
-	return submit_bias(a_bias, g_bias, persist_gyro, false, operation_id, feedback, prior_error, generation);
+	return submit_bias(g_bias, persist_gyro, false, operation_id, feedback, prior_error, generation);
 }
 
 
@@ -282,7 +274,7 @@ void sensor_calibration_record_storage_error(uint32_t generation, int error)
 	}
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
 	if (pending.generation == generation &&
-	    (pending.effect != SENSOR_CALIBRATION_UNCHANGED || pending.persist)) {
+	    pending.effect != SENSOR_CALIBRATION_UNCHANGED) {
 		pending.storage_error = error;
 	}
 	k_spin_unlock(&coefficient_lock, key);
@@ -290,7 +282,7 @@ void sensor_calibration_record_storage_error(uint32_t generation, int error)
 int sensor_calibration_reset_imu(void)
 {
 	float zero[3] = {0};
-	int err = submit_bias(zero, zero, true, true, 0, (struct led_token){0}, 0, 0);
+	int err = submit_bias(zero, true, true, 0, (struct led_token){0}, 0, 0);
 	return err ? sensor_operation_result(LED_OWNER_IMU, err, false) : 0;
 }
 
@@ -309,9 +301,7 @@ static int submit_accel(const float matrix[4][3], enum sensor_calibration_effect
 		}
 		pending.coefficients = applied;
 		memcpy(pending.coefficients.accel_matrix, matrix, sizeof(applied.accel_matrix));
-		pending.bias = false;
-		pending.matrix = true;
-		pending.clear_boot_offset = false;
+		pending.write = CAL_WRITE_ACCEL;
 		pending.effect = effect;
 		pending.operation_id = operation_id;
 		pending.feedback = effect == SENSOR_CALIBRATION_COEFFICIENTS_CHANGED ?
@@ -360,7 +350,8 @@ enum sensor_calibration_effect sensor_calibration_apply_pending(void)
 		k_spin_unlock(&coefficient_lock, key);
 		return SENSOR_CALIBRATION_UNCHANGED;
 	}
-	enum sensor_calibration_effect effect = pending.effect;
+	enum sensor_calibration_effect effect = pending.persist
+		? SENSOR_CALIBRATION_UNCHANGED : pending.effect;
 	if (effect == SENSOR_CALIBRATION_UNCHANGED) {
 		if (fusion_stale) {
 			effect = SENSOR_CALIBRATION_FRAME_CHANGED;
@@ -372,10 +363,8 @@ enum sensor_calibration_effect sensor_calibration_apply_pending(void)
 		return effect;
 	}
 	applied = pending.coefficients;
-	bool clear_boot_offset = pending.clear_boot_offset;
+	bool clear_boot_offset = pending.write != CAL_WRITE_ACCEL;
 	fusion_stale |= effect != SENSOR_CALIBRATION_COEFFICIENTS_CHANGED;
-	pending.fusion_changed = effect != SENSOR_CALIBRATION_COEFFICIENTS_CHANGED;
-	pending.effect = SENSOR_CALIBRATION_UNCHANGED;
 	pending.persist = true;
 	uint16_t operation_id = pending.operation_id;
 	cal_event_end(operation_id, CAL_OUTCOME_SUCCESS, CAL_PHASE_APPLIED, CAL_REASON_NONE);
@@ -406,27 +395,16 @@ void sensor_calibration_persist_pending(void)
 	}
 	/* Admission stays closed until persistence completes, so this transaction
 	 * remains immutable while the spinlock is released for flash operations. */
-	sensor_imu_calibration_t next = pending.coefficients;
-	bool bias = pending.bias;
-	bool matrix = pending.matrix;
-	bool persist_gyro = pending.persist_gyro;
+	const sensor_imu_calibration_t *next = &pending.coefficients;
+	enum calibration_write write = pending.write;
 	uint16_t operation_id = pending.operation_id;
 	k_spin_unlock(&coefficient_lock, key);
 	sys_warm_transaction_begin();
 	int err = 0;
-	if (bias) {
-#if !CONFIG_SENSOR_USE_ACCEL_CALIBRATION
-		err = sys_write(MAIN_ACCEL_BIAS_ID, &retained->accelBias, next.accel_bias, sizeof(next.accel_bias));
-#endif
-		if (persist_gyro) {
-			int gyro_err = sys_write(MAIN_GYRO_BIAS_ID, &retained->gyroBias, next.gyro_bias, sizeof(next.gyro_bias));
-			if (gyro_err < 0) {
-				err = gyro_err;
-			}
-		}
-	}
-	if (matrix) {
-		err = sys_write(MAIN_ACC_6_BIAS_ID, &retained->accBAinv, next.accel_matrix, sizeof(next.accel_matrix));
+	if (write == CAL_WRITE_GYRO) {
+		err = sys_write(MAIN_GYRO_BIAS_ID, &retained->gyroBias, next->gyro_bias, sizeof(next->gyro_bias));
+	} else if (write == CAL_WRITE_ACCEL) {
+		err = sys_write(MAIN_ACC_6_BIAS_ID, &retained->accBAinv, next->accel_matrix, sizeof(next->accel_matrix));
 	}
 	retained_update();
 	if (err < 0) {
@@ -439,8 +417,10 @@ void sensor_calibration_persist_pending(void)
 	}
 	pending.persist = false;
 	pending.operation_id = 0;
-	fusion_save_pending |= pending.fusion_changed;
-	if (pending.feedback.session && fusion_stale && pending.fusion_changed) {
+	bool fusion_changed = pending.effect != SENSOR_CALIBRATION_COEFFICIENTS_CHANGED;
+	pending.effect = SENSOR_CALIBRATION_UNCHANGED;
+	fusion_save_pending |= fusion_changed;
+	if (pending.feedback.session && fusion_stale && fusion_changed) {
 		frame_completion.token = pending.feedback;
 		frame_completion.partial = pending.partial;
 		frame_completion.storage_error = pending.storage_error;
@@ -459,8 +439,7 @@ bool sensor_calibration_fusion_stale(void)
 {
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
 	bool stale = fusion_stale || pending.effect == SENSOR_CALIBRATION_BIAS_CHANGED
-		|| pending.effect == SENSOR_CALIBRATION_FRAME_CHANGED
-		|| (pending.persist && pending.fusion_changed);
+		|| pending.effect == SENSOR_CALIBRATION_FRAME_CHANGED;
 	k_spin_unlock(&coefficient_lock, key);
 	return stale;
 }
@@ -505,7 +484,7 @@ void sensor_calibration_clear_begin(void)
 	sensor_calibration_invalidate_requests();
 	k_spinlock_key_t key = k_spin_lock(&coefficient_lock);
 	clearing = true;
-	if (pending.effect != SENSOR_CALIBRATION_UNCHANGED) {
+	if (!pending.persist && pending.effect != SENSOR_CALIBRATION_UNCHANGED) {
 		cal_event_end(pending.operation_id, CAL_OUTCOME_CANCELLED, CAL_PHASE_APPLY_PENDING, CAL_REASON_RESET);
 		clear_event_pending = pending.operation_id != 0;
 	}
@@ -548,13 +527,9 @@ void sensor_calibration_apply_accel(float a[3])
 
 void sensor_calibration_subtract_gyro_bias(float g[3])
 {
-#if CONFIG_CMSIS_DSP
-	arm_sub_f32(g, applied.gyro_bias, g, 3);
-#else
 	for (int i = 0; i < 3; i++) {
 		g[i] -= applied.gyro_bias[i];
 	}
-#endif
 }
 
 void sensor_calibration_gyro_bias(float out[3])

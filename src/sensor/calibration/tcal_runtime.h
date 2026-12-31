@@ -37,15 +37,11 @@
 
 #define BOOT_CAL_TIME_WINDOW_START_MS 5000
 #define BOOT_CAL_TIME_WINDOW_END_MS 30000
+#define BOOT_CAL_QUALITY_CHECK_INTERVAL_MS 250
 #define BOOT_CAL_MAX_ATTEMPTS 2
-#define BOOT_CAL_MIN_CURVE_POINTS 4
+#define BOOT_CAL_MIN_CURVE_POINTS 5
 
-#define RUNTIME_CAL_REST_TIME_MS 8000
-#define RUNTIME_CAL_COOLDOWN_MS 60000
-#define RUNTIME_CAL_MIN_UPTIME_MS 60000
-#define RUNTIME_CAL_TEMP_CHANGE_MIN 1.0f
 #define RUNTIME_CAL_SAMPLE_TIME_MS 3000
-#define RUNTIME_CAL_FAILURE_COOLDOWN_MS 30000
 
 /* Rising preferred; falling still accepted but weakly updates the shared slot. */
 #define TCAL_HYSTERESIS_EMA_RISING 0.7f
@@ -64,9 +60,12 @@ typedef enum {
 	TCAL_DIR_FALLING,
 } tcal_temp_direction_t;
 
-/* Shared with calibration.c IMU-cal / clear / status paths */
-extern tcal_temp_direction_t tcal_current_direction;
-extern float tcal_direction_ref_temp;
+/* Caller holds the T-Cal lock for direction and point access. */
+void sensor_tcal_track_direction(float temp);
+void sensor_tcal_reset_direction(void);
+struct TempCalPoint;
+void sensor_tcal_blend_point(const struct TempCalPoint *point, const float measured[3], float bias[3]);
+
 extern float runtime_cal_last_temp;
 
 void update_tcal_state(void);
@@ -95,6 +94,7 @@ uint32_t sensor_tcal_backup_input_generation(void);
 void sensor_tcal_backup_input_lost(void);
 /* Caller holds the T-Cal lock across point mutation and publication. */
 void sensor_tcal_refresh_model(void);
+bool sensor_tcal_curve_apply_ready_locked(void);
 uint32_t sensor_tcal_reference_generation(void);
 bool sensor_tcal_take_bias_reset(void);
 void sensor_tcal_clear_doffset(void);
@@ -105,6 +105,7 @@ void sensor_tcal_feedback_applied(uint32_t reference_generation, bool offset_app
 void sensor_tcal_feedback_cancel(void);
 
 /* calibration_thread entry points (were file-local) */
+#define BOOT_CAL_FALLBACK_IMU 1
 int sensor_perform_boot_calibration(void);
 int sensor_perform_runtime_calibration(void);
 

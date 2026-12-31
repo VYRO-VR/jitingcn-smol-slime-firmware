@@ -194,7 +194,7 @@ static int divider_setup(void) {
 	}
 
 	if (iocp->channel == 12) { // VDDHDIV5
-		asp->oversampling = 2;
+		asp->oversampling = 5;
 		accp->acquisition_time = ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 10);
 	}
 
@@ -211,10 +211,6 @@ static int divider_setup(void) {
 #endif
 
 static bool battery_ok;
-#if USE_PMIC_CHARGER
-static int64_t charger_sample_ms;
-static bool charger_sample_valid;
-#endif
 
 static int battery_setup() {
 #if USE_PMIC_CHARGER
@@ -257,7 +253,6 @@ int battery_measure_enable(bool enable) {
 
 int battery_sample(void) {
 #if USE_PMIC_CHARGER
-	charger_sample_valid = false;
 	if (!battery_ok) {
 		return -ENODEV;
 	}
@@ -269,10 +264,6 @@ int battery_sample(void) {
 
 	struct sensor_value voltage;
 	rc = sensor_channel_get(charger, SENSOR_CHAN_GAUGE_VOLTAGE, &voltage);
-	if (rc == 0) {
-		charger_sample_ms = k_uptime_get();
-		charger_sample_valid = true;
-	}
 	return rc == 0 ? sensor_value_to_milli(&voltage) : rc;
 #else
 	int rc = -ENOENT;
@@ -303,7 +294,7 @@ int battery_sample(void) {
 				battery_uv = battery_uv * dcp->full_ohm / dcp->output_ohm;
 			}
 			rc = battery_uv / 1000;
-			LOG_INF("raw %d ~ %d uV => %d mV\n", ddp->raw, adc_uv, rc);
+			LOG_DBG("raw %d ~ %d uV => %d mV", ddp->raw, adc_uv, rc);
 		}
 	}
 
@@ -311,9 +302,9 @@ int battery_sample(void) {
 #endif
 }
 
-int battery_charger_state(bool *plugged, bool *charging, bool *charged)
-{
 #if USE_PMIC_CHARGER
+int battery_charger_snapshot(bool sample_valid, bool *plugged, bool *charging, bool *charged)
+{
 	if (!battery_ok) {
 		return -ENODEV;
 	}
@@ -325,42 +316,19 @@ int battery_charger_state(bool *plugged, bool *charging, bool *charged)
 		return rc;
 	}
 	*plugged = value.val1 != 0;
+	if (!sample_valid) {
+		return -EAGAIN;
+	}
 
 	rc = sensor_channel_get(charger, SENSOR_CHAN_NPM13XX_CHARGER_STATUS, &value);
 	if (rc != 0) {
 		return rc;
 	}
-	*charged = (value.val1 & BIT(1)) != 0;
 	*charging = (value.val1 & (BIT(2) | BIT(3) | BIT(4))) != 0;
+	*charged = (value.val1 & BIT(1)) != 0 && !*charging;
 	return 0;
-#else
-	ARG_UNUSED(plugged);
-	ARG_UNUSED(charging);
-	ARG_UNUSED(charged);
-	return -ENOTSUP;
-#endif
 }
-
-int battery_charger_snapshot(bool *plugged, bool *charging, bool *charged)
-{
-#if USE_PMIC_CHARGER
-	/* The power owner fetches each 100 ms iteration. Preserve the 1500 ms
-	 * freshness allowance, but reject stopped or incompletely read samples. */
-	if (!charger_sample_valid || k_uptime_get() - charger_sample_ms > 1500) return -EAGAIN;
-	bool external, active, full;
-	int err = battery_charger_state(&external, &active, &full);
-	if (err) return err;
-	*plugged = external;
-	*charging = active;
-	*charged = full && !active;
-	return 0;
-#else
-	ARG_UNUSED(plugged);
-	ARG_UNUSED(charging);
-	ARG_UNUSED(charged);
-	return -ENOTSUP;
 #endif
-}
 
 unsigned int
 battery_level_pptt(unsigned int batt_mV, const struct battery_level_point* curve) {
@@ -401,15 +369,13 @@ static const struct battery_level_point levels[] = {
 	{500, 3400},
 	{0, 3200},
 #else
+#if !CONFIG_BATTERY_NO_MAPPING
 #warning "Battery voltage map not defined"
+#endif
 	{10000, 0},
 	{0, 0},
 #endif
 };
-
-int read_batt() {
-	return read_batt_mV(NULL);
-}
 
 int read_batt_mV(int* out) {
 	int rc = battery_measure_enable(true);
@@ -422,10 +388,12 @@ int read_batt_mV(int* out) {
 		return rc;
 	}
 
-	/* Honor slow measurement switches while retaining the existing 200 us
-	 * minimum for boards using the binding's shorter default.
-	 */
-	k_usleep(MAX(200, DT_PROP_OR(VBATT, power_on_sample_delay_us, 200)));
+#if !USE_PMIC_CHARGER
+	/* Only wait for divider settling when a switched power GPIO is present. */
+	if (divider_config.power_gpios.port != NULL) {
+		k_usleep(MAX(200, DT_PROP_OR(VBATT, power_on_sample_delay_us, 200)));
+	}
+#endif
 
 	int batt_mV = battery_sample();
 
